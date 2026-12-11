@@ -1,0 +1,478 @@
+package com.newscast.ai
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.*
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
+import android.util.Base64
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.transformer.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    NewsCastScreen()
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun NewsCastScreen() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val prefs = remember { context.getSharedPreferences("newscast_prefs", Context.MODE_PRIVATE) }
+
+    var apiKey by remember { mutableStateOf(prefs.getString("gemini_api_key", "") ?: "") }
+    var newsUrl by remember { mutableStateOf("") }
+    var headline by remember { mutableStateOf("") }
+    var scriptText by remember { mutableStateOf("") }
+    var selectedVoice by remember { mutableStateOf("Kore") }
+    var selectedImages by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var statusMessage by remember { mutableStateOf("Siap membuat video vertikal 1080p (15 detik)") }
+    var isProcessing by remember { mutableStateOf(false) }
+
+    val imagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 6)
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            selectedImages = uris
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp)
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = "NewsCast AI (Hardware Render 1080p)",
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.Bold
+        )
+
+        // Input Gemini API Key
+        OutlinedTextField(
+            value = apiKey,
+            onValueChange = {
+                apiKey = it
+                prefs.edit().putString("gemini_api_key", it.trim()).apply()
+            },
+            label = { Text("Gemini API Key") },
+            visualTransformation = PasswordVisualTransformation(),
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+
+        // Input Link Berita
+        OutlinedTextField(
+            value = newsUrl,
+            onValueChange = { newsUrl = it },
+            label = { Text("Link Alamat Web Berita") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+
+        Button(
+            onClick = {
+                if (apiKey.isBlank() || newsUrl.isBlank()) {
+                    Toast.makeText(context, "Isi API Key dan Link Berita dulu!", Toast.LENGTH_SHORT).show()
+                    return@Button
+                }
+                scope.launch {
+                    isProcessing = true
+                    statusMessage = "AI sedang merangkum berita untuk 15 detik..."
+                    try {
+                        val (title, script) = fetchNewsScriptFromGemini(apiKey.trim(), newsUrl.trim())
+                        headline = title
+                        scriptText = script
+                        statusMessage = "Naskah 15 detik siap! Pilih gambar lalu render."
+                    } catch (e: Exception) {
+                        statusMessage = "Gagal ambil berita: ${e.message}"
+                    } finally {
+                        isProcessing = false
+                    }
+                }
+            },
+            enabled = !isProcessing,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("1. Buat Naskah 15 Detik dari Link")
+        }
+
+        OutlinedTextField(
+            value = headline,
+            onValueChange = { headline = it },
+            label = { Text("Judul Singkat (Banner Atas)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+
+        OutlinedTextField(
+            value = scriptText,
+            onValueChange = { scriptText = it },
+            label = { Text("Naskah Voice Over (28-35 Kata)") },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 3
+        )
+
+        // Pilihan Suara Narator
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("Kore", "Puck", "Charon", "Aoede").forEach { voice ->
+                FilterChip(
+                    selected = selectedVoice == voice,
+                    onClick = { selectedVoice = voice },
+                    label = { Text(voice) }
+                )
+            }
+        }
+
+        // Pilih Gambar dari Galeri HP
+        OutlinedButton(
+            onClick = {
+                imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            },
+            enabled = !isProcessing,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("2. Pilih Gambar Berita (${selectedImages.size} gambar dipilih)")
+        }
+
+        // Tombol Render Hardware HP & Simpan ke Galeri
+        Button(
+            onClick = {
+                if (apiKey.isBlank() || scriptText.isBlank() || selectedImages.isEmpty()) {
+                    Toast.makeText(context, "Lengkapi API Key, Naskah, dan Gambar!", Toast.LENGTH_SHORT).show()
+                    return@Button
+                }
+                scope.launch {
+                    isProcessing = true
+                    try {
+                        statusMessage = "Membuat suara AI Voice Over..."
+                        val wavFile = generateVoiceOverWav(context, apiKey.trim(), scriptText.trim(), selectedVoice)
+
+                        statusMessage = "Menyiapkan slide 1080x1920..."
+                        val slideFiles = prepareVerticalSlides(context, selectedImages, headline, scriptText)
+
+                        statusMessage = "Merender video 1080p dengan mesin HP..."
+                        val outputMp4 = File(context.cacheDir, "render_1080p_${System.currentTimeMillis()}.mp4")
+                        renderWithMedia3Hardware(context, slideFiles, wavFile, outputMp4)
+
+                        statusMessage = "Menyimpan ke Galeri HP..."
+                        saveVideoToGallery(context, outputMp4)
+
+                        statusMessage = "SELESAI! Video 1080p tersimpan di Galeri (Movies/NewsCastAI)."
+                        Toast.makeText(context, "Video berhasil disimpan ke Galeri!", Toast.LENGTH_LONG).show()
+                    } catch (e: Exception) {
+                        statusMessage = "Error render: ${e.message}"
+                    } finally {
+                        isProcessing = false
+                    }
+                }
+            },
+            enabled = !isProcessing,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("3. Render 1080p (Mesin HP) & Simpan ke Galeri")
+        }
+
+        if (isProcessing) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        }
+
+        Text(
+            text = statusMessage,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.primary
+        )
+    }
+}
+
+private val httpClient = OkHttpClient.Builder()
+    .connectTimeout(30, TimeUnit.SECONDS)
+    .readTimeout(60, TimeUnit.SECONDS)
+    .build()
+
+// 1. Panggil Gemini API untuk merangkum link berita menjadi naskah 15 detik
+suspend fun fetchNewsScriptFromGemini(apiKey: String, url: String): Pair<String, String> = withContext(Dispatchers.IO) {
+    val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey"
+    val prompt = """
+        Baca berita dari tautan ini: $url
+        Buat ringkasan narasi berita Bahasa Indonesia untuk durasi TEPAT 15 DETIK (28 sampai 34 kata saja).
+        Format wajib:
+        JUDUL: [Maksimal 4 kata]
+        NASKAH: [28-34 kata tanpa tanda bintang atau kurung]
+    """.trimIndent()
+
+    val bodyJson = JSONObject().apply {
+        put("contents", JSONArray().put(JSONObject().apply {
+            put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+        }))
+        put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
+    }
+
+    val request = Request.Builder()
+        .url(endpoint)
+        .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
+        .build()
+
+    httpClient.newCall(request).execute().use { resp ->
+        val raw = resp.body?.string() ?: throw Exception("Respon kosong")
+        if (!resp.isSuccessful) throw Exception("HTTP ${resp.code}: $raw")
+
+        val text = JSONObject(raw)
+            .getJSONArray("candidates").getJSONObject(0)
+            .getJSONObject("content").getJSONArray("parts")
+            .getJSONObject(0).getString("text")
+
+        var title = "BERITA TERKINI"
+        var script = text
+        text.lines().forEach { line ->
+            if (line.startsWith("JUDUL:", ignoreCase = true)) {
+                title = line.substringAfter(":").replace("*", "").trim()
+            } else if (line.startsWith("NASKAH:", ignoreCase = true)) {
+                script = line.substringAfter(":").replace("*", "").trim()
+            }
+        }
+        Pair(title, script)
+    }
+}
+
+// 2. Panggil Gemini TTS untuk menghasilkan file audio WAV
+suspend fun generateVoiceOverWav(context: Context, apiKey: String, script: String, voiceName: String): File = withContext(Dispatchers.IO) {
+    val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=$apiKey"
+    val bodyJson = JSONObject().apply {
+        put("contents", JSONArray().put(JSONObject().apply {
+            put("parts", JSONArray().put(JSONObject().put("text", "Bacakan dengan gaya pembawa berita profesional: $script")))
+        }))
+        put("generationConfig", JSONObject().apply {
+            put("responseModalities", JSONArray().put("AUDIO"))
+            put("speechConfig", JSONObject().apply {
+                put("voiceConfig", JSONObject().apply {
+                    put("prebuiltVoiceConfig", JSONObject().put("voiceName", voiceName))
+                })
+            })
+        })
+    }
+
+    val request = Request.Builder()
+        .url(endpoint)
+        .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
+        .build()
+
+    httpClient.newCall(request).execute().use { resp ->
+        val raw = resp.body?.string() ?: throw Exception("TTS kosong")
+        if (!resp.isSuccessful) throw Exception("TTS Error ${resp.code}")
+
+        val base64Audio = JSONObject(raw)
+            .getJSONArray("candidates").getJSONObject(0)
+            .getJSONObject("content").getJSONArray("parts")
+            .getJSONObject(0).getJSONObject("inlineData").getString("data")
+
+        val pcmBytes = Base64.decode(base64Audio, Base64.DEFAULT)
+        // Potong maksimal 15 detik (24000 Hz * 2 byte * 15 detik = 720.000 bytes)
+        val maxBytes = 24000 * 2 * 15
+        val trimmedPcm = if (pcmBytes.size > maxBytes) pcmBytes.copyOfRange(0, maxBytes) else pcmBytes
+
+        val wavFile = File(context.cacheDir, "voiceover_${System.currentTimeMillis()}.wav")
+        writePcmToWav(trimmedPcm, wavFile, sampleRate = 24000)
+        wavFile
+    }
+}
+
+fun writePcmToWav(pcmData: ByteArray, outFile: File, sampleRate: Int) {
+    val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+    header.put("RIFF".toByteArray())
+    header.putInt(36 + pcmData.size)
+    header.put("WAVE".toByteArray())
+    header.put("fmt ".toByteArray())
+    header.putInt(16)
+    header.putShort(1) // PCM
+    header.putShort(1) // Mono
+    header.putInt(sampleRate)
+    header.putInt(sampleRate * 2)
+    header.putShort(2)
+    header.putShort(16)
+    header.put("data".toByteArray())
+    header.putInt(pcmData.size)
+
+    FileOutputStream(outFile).use { fos ->
+        fos.write(header.array())
+        fos.write(pcmData)
+    }
+}
+
+// 3. Gambar tiap slide ke resolusi 1080x1920 lengkap dengan judul & teks berita
+suspend fun prepareVerticalSlides(context: Context, uris: List<Uri>, headline: String, script: String): List<File> = withContext(Dispatchers.IO) {
+    val words = script.split(" ")
+    val chunkSize = (words.size / uris.size).coerceAtLeast(1)
+
+    uris.mapIndexed { index, uri ->
+        val srcBitmap = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+            ?: throw Exception("Gagal membaca gambar")
+
+        val outBitmap = Bitmap.createBitmap(1080, 1920, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(outBitmap)
+        canvas.drawColor(Color.BLACK)
+
+        // Gambar utama proporsional di tengah
+        val scale = minOf(1080f / srcBitmap.width, 1300f / srcBitmap.height)
+        val drawW = srcBitmap.width * scale
+        val drawH = srcBitmap.height * scale
+        val left = (1080f - drawW) / 2f
+        val top = (1920f - drawH) / 2f - 40f
+        canvas.drawBitmap(srcBitmap, null, RectF(left, top, left + drawW, top + drawH), Paint(Paint.FILTER_BITMAP_FLAG))
+
+        // Banner Judul di Atas
+        val paintBadge = Paint().apply { color = Color.parseColor("#E11D48") }
+        canvas.drawRoundRect(RectF(60f, 120f, 340f, 180f), 16f, 16f, paintBadge)
+
+        val paintText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 36f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        canvas.drawText("NEWS FLASH", 85f, 162f, paintText)
+
+        paintText.textSize = 48f
+        canvas.drawText(headline.uppercase().take(28), 60f, 245f, paintText)
+
+        // Potongan teks narasi di bawah
+        val startIdx = index * chunkSize
+        val endIdx = if (index == uris.lastIndex) words.size else minOf(startIdx + chunkSize, words.size)
+        val subText = if (startIdx < words.size) words.subList(startIdx, endIdx).joinToString(" ") else ""
+
+        if (subText.isNotBlank()) {
+            val bgPaint = Paint().apply { color = Color.argb(210, 15, 15, 20) }
+            canvas.drawRoundRect(RectF(50f, 1520f, 1030f, 1740f), 24f, 24f, bgPaint)
+            paintText.textSize = 40f
+            canvas.drawText(subText.take(42), 80f, 1600f, paintText)
+            if (subText.length > 42) {
+                canvas.drawText(subText.drop(42).take(42), 80f, 1665f, paintText)
+            }
+        }
+
+        val slideFile = File(context.cacheDir, "slide_${index}_${System.currentTimeMillis()}.jpg")
+        FileOutputStream(slideFile).use { outBitmap.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+        srcBitmap.recycle()
+        outBitmap.recycle()
+        slideFile
+    }
+}
+
+// 4. Render menggunakan Hardware MediaCodec HP via Android Media3 Transformer
+suspend fun renderWithMedia3Hardware(
+    context: Context,
+    slides: List<File>,
+    audioFile: File,
+    outputFile: File
+) = suspendCancellableCoroutine { continuation ->
+    val durationPerSlideUs = (15_000_000L / slides.size)
+
+    val imageItems = slides.map { file ->
+        val mediaItem = MediaItem.Builder()
+            .setUri(Uri.fromFile(file))
+            .setImageDurationMs(durationPerSlideUs / 1000L)
+            .build()
+        EditedMediaItem.Builder(mediaItem)
+            .setFrameRate(30)
+            .build()
+    }
+
+    val audioEditedItem = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(audioFile))).build()
+
+    val composition = Composition.Builder(
+        listOf(
+            EditedMediaItemSequence(imageItems),
+            EditedMediaItemSequence(listOf(audioEditedItem))
+        )
+    ).build()
+
+    val transformer = Transformer.Builder(context)
+        .setVideoMimeType(MimeTypes.VIDEO_H264)
+        .setAudioMimeType(MimeTypes.AUDIO_AAC)
+        .addListener(object : Transformer.Listener {
+            override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                if (continuation.isActive) continuation.resume(Unit)
+            }
+
+            override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) {
+                if (continuation.isActive) continuation.resumeWithException(exportException)
+            }
+        })
+        .build()
+
+    transformer.start(composition, outputFile.absolutePath)
+}
+
+// 5. Simpan hasil MP4 langsung ke Galeri HP (Movies/NewsCastAI)
+fun saveVideoToGallery(context: Context, videoFile: File) {
+    val values = ContentValues().apply {
+        put(MediaStore.Video.Media.DISPLAY_NAME, "NewsCast_1080p_${System.currentTimeMillis()}.mp4")
+        put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/NewsCastAI")
+            put(MediaStore.Video.Media.IS_PENDING, 1)
+        }
+    }
+
+    val resolver = context.contentResolver
+    val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+        ?: throw Exception("Gagal membuat file di Galeri")
+
+    resolver.openOutputStream(uri)?.use { out ->
+        videoFile.inputStream().use { input -> input.copyTo(out) }
+    }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        values.clear()
+        values.put(MediaStore.Video.Media.IS_PENDING, 0)
+        resolver.update(uri, values, null, null)
+    }
+}
+
