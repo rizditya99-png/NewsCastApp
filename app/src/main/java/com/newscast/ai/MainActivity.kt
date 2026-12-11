@@ -52,7 +52,6 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.OverlayEffect
-import androidx.media3.effect.OverlaySettings
 import androidx.media3.effect.Presentation
 import androidx.media3.effect.TextureOverlay
 import androidx.media3.transformer.Composition
@@ -64,7 +63,6 @@ import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -457,7 +455,6 @@ fun VideoOverlayMixerScreen() {
     var ornamentPngUri by remember { mutableStateOf<Uri?>(null) }
 
     var isLandscape1080p by remember { mutableStateOf(true) }
-    var fgOpacity by remember { mutableFloatStateOf(0.55f) }
     var isRendering by remember { mutableStateOf(false) }
     var renderProgress by remember { mutableFloatStateOf(0f) }
     var statusMessage by remember { mutableStateOf("Pilih 4 layer media (Background, Video Depan, Bingkai, Ornamen)") }
@@ -497,29 +494,14 @@ fun VideoOverlayMixerScreen() {
             onPick = { pickBgVideo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) }
         )
 
-        // Layer 2: Video Depan
+        // Layer 2: Video Depan / Sisipan
         OverlayLayerCard(
-            title = "Layer 2: Video Depan (Opsional)",
-            subtitle = if (fgVideoUri != null) "Video lapisan kedua terpilih ✓" else "Pilih Video Lapisan Kedua",
+            title = "Layer 2: Video Lanjutan / Depan (Opsional)",
+            subtitle = if (fgVideoUri != null) "Video kedua terpilih ✓" else "Pilih Video Lapisan/Urutan Kedua",
             isSelected = fgVideoUri != null,
             enabled = !isRendering,
             onPick = { pickFgVideo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) }
         )
-
-        if (fgVideoUri != null) {
-            Column {
-                Text(
-                    text = "Transparansi Video Layer 2: ${(fgOpacity * 100).toInt()}%",
-                    style = MaterialTheme.typography.labelMedium
-                )
-                Slider(
-                    value = fgOpacity,
-                    onValueChange = { fgOpacity = it },
-                    valueRange = 0.1f..1.0f,
-                    enabled = !isRendering
-                )
-            }
-        }
 
         // Layer 3: Overlay Bingkai PNG
         OverlayLayerCard(
@@ -572,7 +554,6 @@ fun VideoOverlayMixerScreen() {
                             context = context,
                             bgVideoUri = bgVideoUri!!,
                             fgVideoUri = fgVideoUri,
-                            fgAlpha = fgOpacity,
                             framePngUri = framePngUri,
                             ornamentPngUri = ornamentPngUri,
                             width = outW,
@@ -672,7 +653,6 @@ suspend fun render4LayerGpuTransformer(
     context: Context,
     bgVideoUri: Uri,
     fgVideoUri: Uri?,
-    fgAlpha: Float,
     framePngUri: Uri?,
     ornamentPngUri: Uri?,
     width: Int,
@@ -705,28 +685,24 @@ suspend fun render4LayerGpuTransformer(
         videoEffects.add(OverlayEffect(overlays))
     }
 
-    val bgEdited = EditedMediaItem.Builder(MediaItem.fromUri(bgVideoUri))
-        .setEffects(Effects(emptyList(), videoEffects))
-        .build()
+    val sharedEffects = Effects(emptyList(), videoEffects)
 
-    val sequences = mutableListOf(EditedMediaItemSequence(listOf(bgEdited)))
+    val editedItems = mutableListOf<EditedMediaItem>()
+    editedItems.add(
+        EditedMediaItem.Builder(MediaItem.fromUri(bgVideoUri))
+            .setEffects(sharedEffects)
+            .build()
+    )
 
     if (fgVideoUri != null) {
-        val fgOverlaySettings = OverlaySettings.Builder()
-            .setAlphaScale(fgAlpha)
-            .build()
-        val fgEffects = listOf<Effect>(
-            Presentation.createForWidthAndHeight(width, height, Presentation.LAYOUT_SCALE_TO_FIT),
-            OverlayEffect(emptyList())
+        editedItems.add(
+            EditedMediaItem.Builder(MediaItem.fromUri(fgVideoUri))
+                .setEffects(sharedEffects)
+                .build()
         )
-        val fgEdited = EditedMediaItem.Builder(MediaItem.fromUri(fgVideoUri))
-            .setRemoveAudio(true)
-            .setEffects(Effects(emptyList(), fgEffects))
-            .build()
-        sequences.add(EditedMediaItemSequence(listOf(fgEdited)))
     }
 
-    val composition = Composition.Builder(sequences).build()
+    val composition = Composition.Builder(listOf(EditedMediaItemSequence(editedItems))).build()
 
     withContext(Dispatchers.Main) {
         suspendCancellableCoroutine { cont ->
