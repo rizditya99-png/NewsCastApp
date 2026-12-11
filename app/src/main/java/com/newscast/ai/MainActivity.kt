@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.*
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
@@ -20,6 +21,8 @@ import android.opengl.GLUtils
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -43,7 +46,25 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.media3.common.Effect
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.BitmapOverlay
+import androidx.media3.effect.OverlayEffect
+import androidx.media3.effect.OverlaySettings
+import androidx.media3.effect.Presentation
+import androidx.media3.effect.TextureOverlay
+import androidx.media3.transformer.Composition
+import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.EditedMediaItemSequence
+import androidx.media3.transformer.Effects
+import androidx.media3.transformer.ExportException
+import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.ProgressHolder
+import androidx.media3.transformer.Transformer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -69,13 +90,44 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    NewsCastScreen()
+                    MainCombinedApp()
                 }
             }
         }
     }
 }
 
+@Composable
+fun MainCombinedApp() {
+    var selectedTab by remember { mutableIntStateOf(0) }
+    val tabs = listOf("1. NewsCast AI", "2. Overlay 4 Layer")
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        TabRow(selectedTabIndex = selectedTab) {
+            tabs.forEachIndexed { index, title ->
+                Tab(
+                    selected = selectedTab == index,
+                    onClick = { selectedTab = index },
+                    text = {
+                        Text(
+                            text = title,
+                            fontWeight = if (selectedTab == index) FontWeight.Bold else FontWeight.Normal
+                        )
+                    }
+                )
+            }
+        }
+
+        when (selectedTab) {
+            0 -> NewsCastScreen()
+            1 -> VideoOverlayMixerScreen()
+        }
+    }
+}
+
+// =========================================================================
+// TAB 1: NEWSCAST AI (BERITA LINK + VOICE OVER TETAP + SLIDE UNLIMITED)
+// =========================================================================
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NewsCastScreen() {
@@ -280,7 +332,6 @@ fun NewsCastScreen() {
                     val resLabel = if (is4K) "4K" else "1080p"
 
                     try {
-                        // Tahap 1: Siapkan slide (2% -> 35%)
                         val slideFiles = prepareVerticalSlides(
                             context = context,
                             uris = selectedImages,
@@ -296,7 +347,6 @@ fun NewsCastScreen() {
                         )
                         tempFiles.addAll(slideFiles)
 
-                        // Tahap 2: Rekam suara (35% -> 55%)
                         renderProgress = 0.40f
                         statusMessage = "[40%] Merekam suara pembaca berita ($selectedVoice)..."
                         val audioFile = when (selectedVoice) {
@@ -321,11 +371,11 @@ fun NewsCastScreen() {
                         val audioDurationMs = getAudioDurationMs(audioFile)
                         val durationSecText = String.format(Locale.US, "%.1f", audioDurationMs / 1000.0)
 
-                        // Tahap 3: Render GPU OpenGL + Hardware MediaCodec (55% -> 95%)
                         val outputMp4 = File(context.cacheDir, "render_${resLabel}_${System.currentTimeMillis()}.mp4")
                         tempFiles.add(outputMp4)
 
                         renderUltraFastOpenGLMediaCodec(
+                            cacheDir = context.cacheDir,
                             slides = slideFiles,
                             wavAudioFile = audioFile,
                             totalDurationMs = audioDurationMs,
@@ -339,7 +389,6 @@ fun NewsCastScreen() {
                             }
                         )
 
-                        // Tahap 4: Simpan ke Galeri (95% -> 100%)
                         renderProgress = 0.96f
                         statusMessage = "[96%] Menyimpan video ke Galeri HP..."
                         saveVideoToGallery(context, outputMp4, resLabel)
@@ -393,6 +442,345 @@ fun NewsCastScreen() {
     }
 }
 
+// =========================================================================
+// TAB 2: VIDEO & OVERLAY 4 LAYER (FITUR PROYEK FLUTTER LAMA DI-PORTING KE GPU)
+// =========================================================================
+@androidx.annotation.OptIn(UnstableApi::class)
+@Composable
+fun VideoOverlayMixerScreen() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var bgVideoUri by remember { mutableStateOf<Uri?>(null) }
+    var fgVideoUri by remember { mutableStateOf<Uri?>(null) }
+    var framePngUri by remember { mutableStateOf<Uri?>(null) }
+    var ornamentPngUri by remember { mutableStateOf<Uri?>(null) }
+
+    var isLandscape1080p by remember { mutableStateOf(true) }
+    var fgOpacity by remember { mutableFloatStateOf(0.55f) }
+    var isRendering by remember { mutableStateOf(false) }
+    var renderProgress by remember { mutableFloatStateOf(0f) }
+    var statusMessage by remember { mutableStateOf("Pilih 4 layer media (Background, Video Depan, Bingkai, Ornamen)") }
+
+    val pickBgVideo = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) bgVideoUri = uri
+    }
+    val pickFgVideo = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) fgVideoUri = uri
+    }
+    val pickFramePng = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) framePngUri = uri
+    }
+    val pickOrnamentPng = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) ornamentPngUri = uri
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp)
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = "Video & Overlay 4 Layer (GPU Hardware)",
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.Bold
+        )
+
+        // Layer 1: Video Background
+        OverlayLayerCard(
+            title = "Layer 1: Video Background",
+            subtitle = if (bgVideoUri != null) "Video dasar terpilih ✓" else "Pilih Video Dasar Paling Belakang",
+            isSelected = bgVideoUri != null,
+            enabled = !isRendering,
+            onPick = { pickBgVideo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) }
+        )
+
+        // Layer 2: Video Depan
+        OverlayLayerCard(
+            title = "Layer 2: Video Depan (Opsional)",
+            subtitle = if (fgVideoUri != null) "Video lapisan kedua terpilih ✓" else "Pilih Video Lapisan Kedua",
+            isSelected = fgVideoUri != null,
+            enabled = !isRendering,
+            onPick = { pickFgVideo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) }
+        )
+
+        if (fgVideoUri != null) {
+            Column {
+                Text(
+                    text = "Transparansi Video Layer 2: ${(fgOpacity * 100).toInt()}%",
+                    style = MaterialTheme.typography.labelMedium
+                )
+                Slider(
+                    value = fgOpacity,
+                    onValueChange = { fgOpacity = it },
+                    valueRange = 0.1f..1.0f,
+                    enabled = !isRendering
+                )
+            }
+        }
+
+        // Layer 3: Overlay Bingkai PNG
+        OverlayLayerCard(
+            title = "Layer 3: Overlay Bingkai (PNG)",
+            subtitle = if (framePngUri != null) "Gambar bingkai terpilih ✓" else "Pilih Gambar Bingkai Transparan",
+            isSelected = framePngUri != null,
+            enabled = !isRendering,
+            onPick = { pickFramePng.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+        )
+
+        // Layer 4: Overlay Ornamen PNG
+        OverlayLayerCard(
+            title = "Layer 4: Overlay Ornamen (PNG)",
+            subtitle = if (ornamentPngUri != null) "Gambar ornamen terpilih ✓" else "Pilih Gambar Ornamen / Kaligrafi",
+            isSelected = ornamentPngUri != null,
+            enabled = !isRendering,
+            onPick = { pickOrnamentPng.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+        )
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(
+                selected = isLandscape1080p,
+                onClick = { isLandscape1080p = true },
+                label = { Text("1920×1080 (Landscape)") }
+            )
+            FilterChip(
+                selected = !isLandscape1080p,
+                onClick = { isLandscape1080p = false },
+                label = { Text("1080×1920 (Vertikal)") }
+            )
+        }
+
+        Button(
+            onClick = {
+                if (bgVideoUri == null) {
+                    Toast.makeText(context, "Pilih minimal Layer 1 (Video Background)!", Toast.LENGTH_SHORT).show()
+                    return@Button
+                }
+                scope.launch {
+                    isRendering = true
+                    renderProgress = 0.05f
+                    val startMs = System.currentTimeMillis()
+                    val outW = if (isLandscape1080p) 1920 else 1080
+                    val outH = if (isLandscape1080p) 1080 else 1920
+                    val tempOutput = File(context.cacheDir, "overlay4_gpu_${System.currentTimeMillis()}.mp4")
+
+                    try {
+                        statusMessage = "[5%] Menyiapkan shader GPU OpenGL untuk 4 layer..."
+                        render4LayerGpuTransformer(
+                            context = context,
+                            bgVideoUri = bgVideoUri!!,
+                            fgVideoUri = fgVideoUri,
+                            fgAlpha = fgOpacity,
+                            framePngUri = framePngUri,
+                            ornamentPngUri = ornamentPngUri,
+                            width = outW,
+                            height = outH,
+                            outputFile = tempOutput,
+                            onProgress = { pct ->
+                                renderProgress = 0.05f + (pct * 0.90f)
+                                statusMessage = "[${(renderProgress * 100).toInt()}%] Merender GPU 4 Layer..."
+                            }
+                        )
+
+                        renderProgress = 0.96f
+                        statusMessage = "[96%] Menyimpan hasil ke Galeri HP..."
+                        saveVideoToGallery(context, tempOutput, "Overlay4Layer")
+
+                        renderProgress = 1.0f
+                        val elapsed = String.format(Locale.US, "%.1f", (System.currentTimeMillis() - startMs) / 1000.0)
+                        statusMessage = "[100%] SELESAI dalam ${elapsed} detik! Tersimpan di Galeri (Movies/NewsCastAI)."
+                        Toast.makeText(context, "Gabung 4 Layer Selesai (${elapsed} dtk)!", Toast.LENGTH_LONG).show()
+                    } catch (e: Throwable) {
+                        statusMessage = "Error Overlay GPU: ${e.message ?: e.cause?.message ?: e.javaClass.simpleName}"
+                    } finally {
+                        runCatching { tempOutput.delete() }
+                        isRendering = false
+                    }
+                }
+            },
+            enabled = !isRendering,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            val pctText = if (isRendering) " (${(renderProgress * 100).toInt()}%)" else ""
+            Text("GABUNGKAN VIDEO 4 LAYER (GPU)$pctText")
+        }
+
+        if (isRendering || renderProgress > 0f) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                LinearProgressIndicator(
+                    progress = { renderProgress },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(8.dp)
+                )
+                Text(
+                    text = "${(renderProgress * 100).toInt()}%",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+
+        Text(
+            text = statusMessage,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.primary
+        )
+    }
+}
+
+@Composable
+fun OverlayLayerCard(
+    title: String,
+    subtitle: String,
+    isSelected: Boolean,
+    enabled: Boolean,
+    onPick: () -> Unit
+) {
+    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text(text = title, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyLarge)
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            FilledTonalButton(onClick = onPick, enabled = enabled) {
+                Text(if (isSelected) "Ganti" else "Pilih")
+            }
+        }
+    }
+}
+
+@androidx.annotation.OptIn(UnstableApi::class)
+suspend fun render4LayerGpuTransformer(
+    context: Context,
+    bgVideoUri: Uri,
+    fgVideoUri: Uri?,
+    fgAlpha: Float,
+    framePngUri: Uri?,
+    ornamentPngUri: Uri?,
+    width: Int,
+    height: Int,
+    outputFile: File,
+    onProgress: (Float) -> Unit
+) {
+    val overlays = mutableListOf<TextureOverlay>()
+
+    if (framePngUri != null) {
+        val bmp = withContext(Dispatchers.IO) {
+            val raw = decodeSampledBitmapFromUri(context, framePngUri, width, height)
+            Bitmap.createScaledBitmap(raw, width, height, true)
+        }
+        overlays.add(BitmapOverlay.createStaticBitmapOverlay(bmp))
+    }
+
+    if (ornamentPngUri != null) {
+        val bmp = withContext(Dispatchers.IO) {
+            val raw = decodeSampledBitmapFromUri(context, ornamentPngUri, width, height)
+            Bitmap.createScaledBitmap(raw, width, height, true)
+        }
+        overlays.add(BitmapOverlay.createStaticBitmapOverlay(bmp))
+    }
+
+    val videoEffects = mutableListOf<Effect>(
+        Presentation.createForWidthAndHeight(width, height, Presentation.LAYOUT_SCALE_TO_FIT)
+    )
+    if (overlays.isNotEmpty()) {
+        videoEffects.add(OverlayEffect(overlays))
+    }
+
+    val bgEdited = EditedMediaItem.Builder(MediaItem.fromUri(bgVideoUri))
+        .setEffects(Effects(emptyList(), videoEffects))
+        .build()
+
+    val sequences = mutableListOf(EditedMediaItemSequence(listOf(bgEdited)))
+
+    if (fgVideoUri != null) {
+        val fgOverlaySettings = OverlaySettings.Builder()
+            .setAlphaScale(fgAlpha)
+            .build()
+        val fgEffects = listOf<Effect>(
+            Presentation.createForWidthAndHeight(width, height, Presentation.LAYOUT_SCALE_TO_FIT),
+            OverlayEffect(emptyList())
+        )
+        val fgEdited = EditedMediaItem.Builder(MediaItem.fromUri(fgVideoUri))
+            .setRemoveAudio(true)
+            .setEffects(Effects(emptyList(), fgEffects))
+            .build()
+        sequences.add(EditedMediaItemSequence(listOf(fgEdited)))
+    }
+
+    val composition = Composition.Builder(sequences).build()
+
+    withContext(Dispatchers.Main) {
+        suspendCancellableCoroutine { cont ->
+            val handler = Handler(Looper.getMainLooper())
+            val progressHolder = ProgressHolder()
+            var isDone = false
+
+            val transformer = Transformer.Builder(context)
+                .setVideoMimeType(MimeTypes.VIDEO_H264)
+                .setAudioMimeType(MimeTypes.AUDIO_AAC)
+                .addListener(object : Transformer.Listener {
+                    override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                        isDone = true
+                        if (cont.isActive) cont.resume(Unit)
+                    }
+
+                    override fun onError(
+                        composition: Composition,
+                        exportResult: ExportResult,
+                        exportException: ExportException
+                    ) {
+                        isDone = true
+                        if (cont.isActive) cont.resumeWithException(exportException)
+                    }
+                })
+                .build()
+
+            transformer.start(composition, outputFile.absolutePath)
+
+            val poller = object : Runnable {
+                override fun run() {
+                    if (!isDone && cont.isActive) {
+                        val state = transformer.getProgress(progressHolder)
+                        if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
+                            onProgress((progressHolder.progress / 100f).coerceIn(0f, 1f))
+                        }
+                        handler.postDelayed(this, 150L)
+                    }
+                }
+            }
+            handler.postDelayed(poller, 150L)
+
+            cont.invokeOnCancellation {
+                isDone = true
+                handler.removeCallbacks(poller)
+                transformer.cancel()
+            }
+        }
+    }
+}
+
+// =========================================================================
+// SHARED UTILITIES (FETCH BERITA, TTS BARITON, GPU ENCODER, GALLERY SAVER)
+// =========================================================================
 private val httpClient = OkHttpClient.Builder()
     .connectTimeout(25, TimeUnit.SECONDS)
     .readTimeout(45, TimeUnit.SECONDS)
@@ -427,11 +815,7 @@ suspend fun fetchNewsSmart(apiKey: String, url: String): Pair<String, String> = 
         .take(6)
         .toList()
 
-    val articleSnippet = if (paragraphs.isNotEmpty()) {
-        paragraphs.joinToString(" ")
-    } else {
-        cleanFullTitle
-    }
+    val articleSnippet = if (paragraphs.isNotEmpty()) paragraphs.joinToString(" ") else cleanFullTitle
 
     if (apiKey.isNotBlank()) {
         try {
@@ -731,8 +1115,8 @@ suspend fun prepareVerticalSlides(
     }
 }
 
-// Mesin Render GPU OpenGL ES + Hardware MediaCodec dengan Pelaporan Progres Persen Real-Time
 suspend fun renderUltraFastOpenGLMediaCodec(
+    cacheDir: File,
     slides: List<File>,
     wavAudioFile: File,
     totalDurationMs: Long,
@@ -744,133 +1128,203 @@ suspend fun renderUltraFastOpenGLMediaCodec(
     val safeDurationMs = totalDurationMs.coerceAtLeast(2000L)
     val bitrate = if (width >= 2160) 14_000_000 else 5_000_000
 
-    val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-        setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-        setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-        setInteger(MediaFormat.KEY_FRAME_RATE, 30)
-        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-    }
+    val tempVideoMp4 = File(cacheDir, "v_only_${System.currentTimeMillis()}.mp4")
+    val tempAudioM4a = File(cacheDir, "a_only_${System.currentTimeMillis()}.m4a")
 
-    val videoEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-    videoEncoder.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-    val inputSurface = videoEncoder.createInputSurface()
-    videoEncoder.start()
-
-    val wavBytes = wavAudioFile.readBytes()
-    val sampleRate = ByteBuffer.wrap(wavBytes, 24, 4).order(ByteOrder.LITTLE_ENDIAN).int.coerceAtLeast(16000)
-    val channels = ByteBuffer.wrap(wavBytes, 22, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt().coerceIn(1, 2)
-    val pcmData = if (wavBytes.size > 44) wavBytes.copyOfRange(44, wavBytes.size) else ByteArray(sampleRate * 2)
-
-    val audioFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels).apply {
-        setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-        setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
-        setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
-    }
-    val audioEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
-    audioEncoder.configure(audioFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-    audioEncoder.start()
-
-    val muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-    var videoTrackIndex = -1
-    var audioTrackIndex = -1
-    var muxerStarted = false
-    val bufferInfo = MediaCodec.BufferInfo()
-
-    fun drainEncoder(encoder: MediaCodec, isVideo: Boolean, endOfStream: Boolean) {
-        if (endOfStream && isVideo) {
-            encoder.signalEndOfInputStream()
+    try {
+        val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
         }
-        while (true) {
-            val status = encoder.dequeueOutputBuffer(bufferInfo, 5000L)
-            if (status == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                if (!endOfStream) break
-            } else if (status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                if (isVideo) {
-                    videoTrackIndex = muxer.addTrack(encoder.outputFormat)
+        val videoEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        videoEncoder.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        val inputSurface = videoEncoder.createInputSurface()
+        videoEncoder.start()
+
+        val vMuxer = MediaMuxer(tempVideoMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        var vTrack = -1
+        var vMuxerStarted = false
+        val vInfo = MediaCodec.BufferInfo()
+
+        fun drainVideo(eos: Boolean) {
+            if (eos) videoEncoder.signalEndOfInputStream()
+            var emptySpin = 0
+            while (true) {
+                val status = videoEncoder.dequeueOutputBuffer(vInfo, 5000L)
+                if (status == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    if (!eos || ++emptySpin > 100) break
+                } else if (status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    if (!vMuxerStarted) {
+                        vTrack = vMuxer.addTrack(videoEncoder.outputFormat)
+                        vMuxer.start()
+                        vMuxerStarted = true
+                    }
+                } else if (status >= 0) {
+                    emptySpin = 0
+                    val buf = videoEncoder.getOutputBuffer(status)
+                    if (buf != null && (vInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && vInfo.size > 0 && vMuxerStarted) {
+                        buf.position(vInfo.offset)
+                        buf.limit(vInfo.offset + vInfo.size)
+                        vMuxer.writeSampleData(vTrack, buf, vInfo)
+                    }
+                    videoEncoder.releaseOutputBuffer(status, false)
+                    if ((vInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                }
+            }
+        }
+
+        val eglHelper = EglSurfaceRenderer(inputSurface, width, height)
+        eglHelper.makeCurrent()
+
+        val slideDurationNs = (safeDurationMs * 1_000_000L) / slides.size
+        slides.forEachIndexed { idx, file ->
+            val bmp = BitmapFactory.decodeFile(file.absolutePath)
+            eglHelper.drawBitmapWithPts(bmp, idx * slideDurationNs)
+            bmp.recycle()
+            drainVideo(eos = false)
+            withContext(Dispatchers.Main) {
+                onProgress(((idx + 1).toFloat() / slides.size) * 0.60f)
+            }
+        }
+
+        val lastBmp = BitmapFactory.decodeFile(slides.last().absolutePath)
+        eglHelper.drawBitmapWithPts(lastBmp, safeDurationMs * 1_000_000L)
+        lastBmp.recycle()
+        drainVideo(eos = true)
+
+        eglHelper.release()
+        videoEncoder.stop()
+        videoEncoder.release()
+        inputSurface.release()
+        if (vMuxerStarted) vMuxer.stop()
+        vMuxer.release()
+
+        val wavBytes = wavAudioFile.readBytes()
+        val sampleRate = ByteBuffer.wrap(wavBytes, 24, 4).order(ByteOrder.LITTLE_ENDIAN).int.coerceAtLeast(16000)
+        val channels = ByteBuffer.wrap(wavBytes, 22, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt().coerceIn(1, 2)
+        val pcmData = if (wavBytes.size > 44) wavBytes.copyOfRange(44, wavBytes.size) else ByteArray(sampleRate * 2)
+
+        val audioFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels).apply {
+            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+            setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+        }
+        val audioEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+        audioEncoder.configure(audioFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        audioEncoder.start()
+
+        val aMuxer = MediaMuxer(tempAudioM4a.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        var aTrack = -1
+        var aMuxerStarted = false
+        val aInfo = MediaCodec.BufferInfo()
+
+        fun drainAudio(eos: Boolean) {
+            var emptySpin = 0
+            while (true) {
+                val status = audioEncoder.dequeueOutputBuffer(aInfo, 3000L)
+                if (status == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    if (!eos || ++emptySpin > 100) break
+                } else if (status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    if (!aMuxerStarted) {
+                        aTrack = aMuxer.addTrack(audioEncoder.outputFormat)
+                        aMuxer.start()
+                        aMuxerStarted = true
+                    }
+                } else if (status >= 0) {
+                    emptySpin = 0
+                    val buf = audioEncoder.getOutputBuffer(status)
+                    if (buf != null && (aInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && aInfo.size > 0 && aMuxerStarted) {
+                        buf.position(aInfo.offset)
+                        buf.limit(aInfo.offset + aInfo.size)
+                        aMuxer.writeSampleData(aTrack, buf, aInfo)
+                    }
+                    audioEncoder.releaseOutputBuffer(status, false)
+                    if ((aInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                }
+            }
+        }
+
+        var pcmOffset = 0
+        val bytesPerSample = 2 * channels
+        var audioEosSent = false
+        var loopCount = 0
+        while (!audioEosSent) {
+            val inIdx = audioEncoder.dequeueInputBuffer(5000L)
+            if (inIdx >= 0) {
+                val inBuf = audioEncoder.getInputBuffer(inIdx)!!
+                inBuf.clear()
+                if (pcmOffset >= pcmData.size) {
+                    val endPtsUs = (pcmOffset.toLong() / bytesPerSample) * 1_000_000L / sampleRate
+                    audioEncoder.queueInputBuffer(inIdx, 0, 0, endPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    audioEosSent = true
                 } else {
-                    audioTrackIndex = muxer.addTrack(encoder.outputFormat)
+                    val chunkSize = minOf(inBuf.capacity(), pcmData.size - pcmOffset)
+                    inBuf.put(pcmData, pcmOffset, chunkSize)
+                    val ptsUs = (pcmOffset.toLong() / bytesPerSample) * 1_000_000L / sampleRate
+                    audioEncoder.queueInputBuffer(inIdx, 0, chunkSize, ptsUs, 0)
+                    pcmOffset += chunkSize
                 }
-                if (videoTrackIndex >= 0 && audioTrackIndex >= 0 && !muxerStarted) {
-                    muxer.start()
-                    muxerStarted = true
-                }
-            } else if (status >= 0) {
-                val encodedData = encoder.getOutputBuffer(status)
-                if (encodedData != null && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && bufferInfo.size > 0 && muxerStarted) {
-                    encodedData.position(bufferInfo.offset)
-                    encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                    val trackIdx = if (isVideo) videoTrackIndex else audioTrackIndex
-                    muxer.writeSampleData(trackIdx, encodedData, bufferInfo)
-                }
-                encoder.releaseOutputBuffer(status, false)
-                if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
             }
-        }
-    }
-
-    val eglHelper = EglSurfaceRenderer(inputSurface, width, height)
-    eglHelper.makeCurrent()
-
-    val slideDurationNs = (safeDurationMs * 1_000_000L) / slides.size
-    slides.forEachIndexed { idx, file ->
-        val bmp = BitmapFactory.decodeFile(file.absolutePath)
-        val ptsNs = idx * slideDurationNs
-        eglHelper.drawBitmapWithPts(bmp, ptsNs)
-        bmp.recycle()
-        drainEncoder(videoEncoder, isVideo = true, endOfStream = false)
-
-        withContext(Dispatchers.Main) {
-            onProgress(((idx + 1).toFloat() / slides.size) * 0.65f)
-        }
-    }
-
-    val lastBmp = BitmapFactory.decodeFile(slides.last().absolutePath)
-    eglHelper.drawBitmapWithPts(lastBmp, safeDurationMs * 1_000_000L)
-    lastBmp.recycle()
-    drainEncoder(videoEncoder, isVideo = true, endOfStream = true)
-    eglHelper.release()
-
-    var pcmOffset = 0
-    val bytesPerSample = 2 * channels
-    var audioEosSent = false
-    var chunkCounter = 0
-    while (!audioEosSent) {
-        val inIdx = audioEncoder.dequeueInputBuffer(5000L)
-        if (inIdx >= 0) {
-            val inBuf = audioEncoder.getInputBuffer(inIdx)!!
-            inBuf.clear()
-            if (pcmOffset >= pcmData.size) {
-                audioEncoder.queueInputBuffer(inIdx, 0, 0, (pcmOffset / bytesPerSample) * 1_000_000L / sampleRate, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                audioEosSent = true
-            } else {
-                val chunkSize = minOf(inBuf.capacity(), pcmData.size - pcmOffset)
-                inBuf.put(pcmData, pcmOffset, chunkSize)
-                val ptsUs = (pcmOffset.toLong() / bytesPerSample) * 1_000_000L / sampleRate
-                audioEncoder.queueInputBuffer(inIdx, 0, chunkSize, ptsUs, 0)
-                pcmOffset += chunkSize
-            }
-            chunkCounter++
-            if (chunkCounter % 15 == 0) {
-                val audioRatio = (pcmOffset.toFloat() / pcmData.size.coerceAtLeast(1)).coerceIn(0f, 1f)
+            drainAudio(eos = audioEosSent)
+            if (++loopCount % 12 == 0) {
+                val ratio = (pcmOffset.toFloat() / pcmData.size.coerceAtLeast(1)).coerceIn(0f, 1f)
                 withContext(Dispatchers.Main) {
-                    onProgress(0.65f + (audioRatio * 0.35f))
+                    onProgress(0.60f + ratio * 0.30f)
                 }
             }
         }
-        drainEncoder(audioEncoder, isVideo = false, endOfStream = false)
-    }
-    drainEncoder(audioEncoder, isVideo = false, endOfStream = true)
-    withContext(Dispatchers.Main) { onProgress(1.0f) }
 
-    videoEncoder.stop()
-    videoEncoder.release()
-    inputSurface.release()
-    audioEncoder.stop()
-    audioEncoder.release()
-    if (muxerStarted) {
-        muxer.stop()
+        audioEncoder.stop()
+        audioEncoder.release()
+        if (aMuxerStarted) aMuxer.stop()
+        aMuxer.release()
+
+        val finalMuxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        val vExtractor = MediaExtractor().apply { setDataSource(tempVideoMp4.absolutePath) }
+        val aExtractor = MediaExtractor().apply { setDataSource(tempAudioM4a.absolutePath) }
+
+        vExtractor.selectTrack(0)
+        aExtractor.selectTrack(0)
+        val outVTrack = finalMuxer.addTrack(vExtractor.getTrackFormat(0))
+        val outATrack = finalMuxer.addTrack(aExtractor.getTrackFormat(0))
+        finalMuxer.start()
+
+        val copyBuf = ByteBuffer.allocate(512 * 1024)
+        val copyInfo = MediaCodec.BufferInfo()
+
+        while (true) {
+            val size = vExtractor.readSampleData(copyBuf, 0)
+            if (size < 0) break
+            copyInfo.offset = 0
+            copyInfo.size = size
+            copyInfo.presentationTimeUs = vExtractor.sampleTime
+            copyInfo.flags = vExtractor.sampleFlags
+            finalMuxer.writeSampleData(outVTrack, copyBuf, copyInfo)
+            vExtractor.advance()
+        }
+
+        while (true) {
+            val size = aExtractor.readSampleData(copyBuf, 0)
+            if (size < 0) break
+            copyInfo.offset = 0
+            copyInfo.size = size
+            copyInfo.presentationTimeUs = aExtractor.sampleTime
+            copyInfo.flags = aExtractor.sampleFlags
+            finalMuxer.writeSampleData(outATrack, copyBuf, copyInfo)
+            aExtractor.advance()
+        }
+
+        vExtractor.release()
+        aExtractor.release()
+        finalMuxer.stop()
+        finalMuxer.release()
+        withContext(Dispatchers.Main) { onProgress(1.0f) }
+    } finally {
+        runCatching { tempVideoMp4.delete() }
+        runCatching { tempAudioM4a.delete() }
     }
-    muxer.release()
 }
 
 private class EglSurfaceRenderer(surface: Surface, private val width: Int, private val height: Int) {
