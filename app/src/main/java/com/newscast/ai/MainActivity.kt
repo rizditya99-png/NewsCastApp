@@ -27,7 +27,12 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
-import androidx.media3.transformer.*
+import androidx.media3.transformer.Composition
+import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.EditedMediaItemSequence
+import androidx.media3.transformer.ExportException
+import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.Transformer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -96,7 +101,6 @@ fun NewsCastScreen() {
             fontWeight = FontWeight.Bold
         )
 
-        // Input Gemini API Key
         OutlinedTextField(
             value = apiKey,
             onValueChange = {
@@ -109,7 +113,6 @@ fun NewsCastScreen() {
             singleLine = true
         )
 
-        // Input Link Berita
         OutlinedTextField(
             value = newsUrl,
             onValueChange = { newsUrl = it },
@@ -161,7 +164,6 @@ fun NewsCastScreen() {
             minLines = 3
         )
 
-        // Pilihan Suara Narator
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("Kore", "Puck", "Charon", "Aoede").forEach { voice ->
                 FilterChip(
@@ -172,7 +174,6 @@ fun NewsCastScreen() {
             }
         }
 
-        // Pilih Gambar dari Galeri HP
         OutlinedButton(
             onClick = {
                 imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -183,7 +184,6 @@ fun NewsCastScreen() {
             Text("2. Pilih Gambar Berita (${selectedImages.size} gambar dipilih)")
         }
 
-        // Tombol Render Hardware HP & Simpan ke Galeri
         Button(
             onClick = {
                 if (apiKey.isBlank() || scriptText.isBlank() || selectedImages.isEmpty()) {
@@ -238,7 +238,6 @@ private val httpClient = OkHttpClient.Builder()
     .readTimeout(60, TimeUnit.SECONDS)
     .build()
 
-// 1. Panggil Gemini API untuk merangkum link berita menjadi naskah 15 detik
 suspend fun fetchNewsScriptFromGemini(apiKey: String, url: String): Pair<String, String> = withContext(Dispatchers.IO) {
     val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey"
     val prompt = """
@@ -283,7 +282,6 @@ suspend fun fetchNewsScriptFromGemini(apiKey: String, url: String): Pair<String,
     }
 }
 
-// 2. Panggil Gemini TTS untuk menghasilkan file audio WAV
 suspend fun generateVoiceOverWav(context: Context, apiKey: String, script: String, voiceName: String): File = withContext(Dispatchers.IO) {
     val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=$apiKey"
     val bodyJson = JSONObject().apply {
@@ -315,7 +313,6 @@ suspend fun generateVoiceOverWav(context: Context, apiKey: String, script: Strin
             .getJSONObject(0).getJSONObject("inlineData").getString("data")
 
         val pcmBytes = Base64.decode(base64Audio, Base64.DEFAULT)
-        // Potong maksimal 15 detik (24000 Hz * 2 byte * 15 detik = 720.000 bytes)
         val maxBytes = 24000 * 2 * 15
         val trimmedPcm = if (pcmBytes.size > maxBytes) pcmBytes.copyOfRange(0, maxBytes) else pcmBytes
 
@@ -332,8 +329,8 @@ fun writePcmToWav(pcmData: ByteArray, outFile: File, sampleRate: Int) {
     header.put("WAVE".toByteArray())
     header.put("fmt ".toByteArray())
     header.putInt(16)
-    header.putShort(1) // PCM
-    header.putShort(1) // Mono
+    header.putShort(1)
+    header.putShort(1)
     header.putInt(sampleRate)
     header.putInt(sampleRate * 2)
     header.putShort(2)
@@ -347,7 +344,6 @@ fun writePcmToWav(pcmData: ByteArray, outFile: File, sampleRate: Int) {
     }
 }
 
-// 3. Gambar tiap slide ke resolusi 1080x1920 lengkap dengan judul & teks berita
 suspend fun prepareVerticalSlides(context: Context, uris: List<Uri>, headline: String, script: String): List<File> = withContext(Dispatchers.IO) {
     val words = script.split(" ")
     val chunkSize = (words.size / uris.size).coerceAtLeast(1)
@@ -360,7 +356,6 @@ suspend fun prepareVerticalSlides(context: Context, uris: List<Uri>, headline: S
         val canvas = Canvas(outBitmap)
         canvas.drawColor(Color.BLACK)
 
-        // Gambar utama proporsional di tengah
         val scale = minOf(1080f / srcBitmap.width, 1300f / srcBitmap.height)
         val drawW = srcBitmap.width * scale
         val drawH = srcBitmap.height * scale
@@ -368,7 +363,6 @@ suspend fun prepareVerticalSlides(context: Context, uris: List<Uri>, headline: S
         val top = (1920f - drawH) / 2f - 40f
         canvas.drawBitmap(srcBitmap, null, RectF(left, top, left + drawW, top + drawH), Paint(Paint.FILTER_BITMAP_FLAG))
 
-        // Banner Judul di Atas
         val paintBadge = Paint().apply { color = Color.parseColor("#E11D48") }
         canvas.drawRoundRect(RectF(60f, 120f, 340f, 180f), 16f, 16f, paintBadge)
 
@@ -382,7 +376,6 @@ suspend fun prepareVerticalSlides(context: Context, uris: List<Uri>, headline: S
         paintText.textSize = 48f
         canvas.drawText(headline.uppercase().take(28), 60f, 245f, paintText)
 
-        // Potongan teks narasi di bawah
         val startIdx = index * chunkSize
         val endIdx = if (index == uris.lastIndex) words.size else minOf(startIdx + chunkSize, words.size)
         val subText = if (startIdx < words.size) words.subList(startIdx, endIdx).joinToString(" ") else ""
@@ -405,7 +398,6 @@ suspend fun prepareVerticalSlides(context: Context, uris: List<Uri>, headline: S
     }
 }
 
-// 4. Render menggunakan Hardware MediaCodec HP via Android Media3 Transformer
 suspend fun renderWithMedia3Hardware(
     context: Context,
     slides: List<File>,
@@ -450,7 +442,6 @@ suspend fun renderWithMedia3Hardware(
     transformer.start(composition, outputFile.absolutePath)
 }
 
-// 5. Simpan hasil MP4 langsung ke Galeri HP (Movies/NewsCastAI)
 fun saveVideoToGallery(context: Context, videoFile: File) {
     val values = ContentValues().apply {
         put(MediaStore.Video.Media.DISPLAY_NAME, "NewsCast_1080p_${System.currentTimeMillis()}.mp4")
@@ -475,4 +466,3 @@ fun saveVideoToGallery(context: Context, videoFile: File) {
         resolver.update(uri, values, null, null)
     }
 }
-
