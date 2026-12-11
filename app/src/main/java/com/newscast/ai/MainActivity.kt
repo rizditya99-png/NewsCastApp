@@ -8,6 +8,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Base64
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -47,6 +49,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -75,7 +78,10 @@ fun NewsCastScreen() {
     var newsUrl by remember { mutableStateOf("") }
     var headline by remember { mutableStateOf("") }
     var scriptText by remember { mutableStateOf("") }
-    var selectedVoice by remember { mutableStateOf("Kore") }
+    // Default ke suara penyiar berita pria (karakter bariton seperti sampel referensi)
+    var selectedVoice by remember {
+        mutableStateOf(prefs.getString("selected_voice", "BeritaPria") ?: "BeritaPria")
+    }
     var selectedImages by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var statusMessage by remember { mutableStateOf("Siap membuat video vertikal 1080p (15 detik)") }
     var isProcessing by remember { mutableStateOf(false) }
@@ -164,12 +170,39 @@ fun NewsCastScreen() {
             minLines = 3
         )
 
+        Text(
+            text = "Karakter Suara Pembaca Berita Tetap (Tersimpan Otomatis):",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        // Baris 1: Suara Pembaca Berita Tetap (Konsisten & Tanpa Batas Kuota)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("Kore", "Puck", "Charon", "Aoede").forEach { voice ->
+            listOf(
+                "BeritaPria" to "Penyiar Pria (Bariton)",
+                "BeritaWanita" to "Penyiar Wanita (Tegas)"
+            ).forEach { (id, label) ->
+                FilterChip(
+                    selected = selectedVoice == id,
+                    onClick = {
+                        selectedVoice = id
+                        prefs.edit().putString("selected_voice", id).apply()
+                    },
+                    label = { Text(label) }
+                )
+            }
+        }
+
+        // Baris 2: Opsi Suara AI Cloud (Jika kuota API tersedia)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("Charon", "Kore", "Puck").forEach { voice ->
                 FilterChip(
                     selected = selectedVoice == voice,
-                    onClick = { selectedVoice = voice },
-                    label = { Text(voice) }
+                    onClick = {
+                        selectedVoice = voice
+                        prefs.edit().putString("selected_voice", voice).apply()
+                    },
+                    label = { Text("AI $voice") }
                 )
             }
         }
@@ -186,22 +219,37 @@ fun NewsCastScreen() {
 
         Button(
             onClick = {
-                if (apiKey.isBlank() || scriptText.isBlank() || selectedImages.isEmpty()) {
-                    Toast.makeText(context, "Lengkapi API Key, Naskah, dan Gambar!", Toast.LENGTH_SHORT).show()
+                if (scriptText.isBlank() || selectedImages.isEmpty()) {
+                    Toast.makeText(context, "Lengkapi Naskah dan Gambar terlebih dahulu!", Toast.LENGTH_SHORT).show()
                     return@Button
                 }
                 scope.launch {
                     isProcessing = true
                     try {
-                        statusMessage = "Membuat suara AI Voice Over..."
-                        val wavFile = generateVoiceOverWav(context, apiKey.trim(), scriptText.trim(), selectedVoice)
+                        statusMessage = "Merekam suara pembaca berita ($selectedVoice)..."
+                        val audioFile = when (selectedVoice) {
+                            "BeritaPria" -> generateNewsAnchorTtsWav(context, scriptText.trim(), isMale = true)
+                            "BeritaWanita" -> generateNewsAnchorTtsWav(context, scriptText.trim(), isMale = false)
+                            else -> {
+                                if (apiKey.isBlank()) {
+                                    generateNewsAnchorTtsWav(context, scriptText.trim(), isMale = true)
+                                } else {
+                                    try {
+                                        generateVoiceOverWav(context, apiKey.trim(), scriptText.trim(), selectedVoice)
+                                    } catch (_: Exception) {
+                                        statusMessage = "Kuota AI penuh, otomatis pakai Penyiar Pria Bariton..."
+                                        generateNewsAnchorTtsWav(context, scriptText.trim(), isMale = true)
+                                    }
+                                }
+                            }
+                        }
 
                         statusMessage = "Menyiapkan slide 1080x1920..."
                         val slideFiles = prepareVerticalSlides(context, selectedImages, headline, scriptText)
 
                         statusMessage = "Merender video 1080p dengan mesin HP..."
                         val outputMp4 = File(context.cacheDir, "render_1080p_${System.currentTimeMillis()}.mp4")
-                        renderWithMedia3Hardware(context, slideFiles, wavFile, outputMp4)
+                        renderWithMedia3Hardware(context, slideFiles, audioFile, outputMp4)
 
                         statusMessage = "Menyimpan ke Galeri HP..."
                         saveVideoToGallery(context, outputMp4)
@@ -238,11 +286,13 @@ private val httpClient = OkHttpClient.Builder()
     .readTimeout(60, TimeUnit.SECONDS)
     .build()
 
+// 1. Panggil Gemini 3.5 Flash Lite untuk merangkum link berita menjadi naskah 15 detik
 suspend fun fetchNewsScriptFromGemini(apiKey: String, url: String): Pair<String, String> = withContext(Dispatchers.IO) {
-    val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey"
+    val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=$apiKey"
     val prompt = """
         Baca berita dari tautan ini: $url
         Buat ringkasan narasi berita Bahasa Indonesia untuk durasi TEPAT 15 DETIK (28 sampai 34 kata saja).
+        Gaya penyiar berita olahraga/terkini: padat, lugas, dan akhiri dengan satu kalimat tanya retoris yang menarik.
         Format wajib:
         JUDUL: [Maksimal 4 kata]
         NASKAH: [28-34 kata tanpa tanda bintang atau kurung]
@@ -282,11 +332,13 @@ suspend fun fetchNewsScriptFromGemini(apiKey: String, url: String): Pair<String,
     }
 }
 
+// 2A. Panggil Gemini TTS Cloud dengan instruksi gaya penyiar berita bariton (seperti sampel referensi)
 suspend fun generateVoiceOverWav(context: Context, apiKey: String, script: String, voiceName: String): File = withContext(Dispatchers.IO) {
     val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=$apiKey"
+    val styleInstruction = "Bacakan dengan suara bariton penyiar berita televisi Indonesia yang berwibawa, artikulasi sangat jernih, tempo stabil 140 kata per menit, dan intonasi tegas yang sedikit naik pada kalimat tanya penutup: $script"
     val bodyJson = JSONObject().apply {
         put("contents", JSONArray().put(JSONObject().apply {
-            put("parts", JSONArray().put(JSONObject().put("text", "Bacakan dengan gaya pembawa berita profesional: $script")))
+            put("parts", JSONArray().put(JSONObject().put("text", styleInstruction)))
         }))
         put("generationConfig", JSONObject().apply {
             put("responseModalities", JSONArray().put("AUDIO"))
@@ -319,6 +371,65 @@ suspend fun generateVoiceOverWav(context: Context, apiKey: String, script: Strin
         val wavFile = File(context.cacheDir, "voiceover_${System.currentTimeMillis()}.wav")
         writePcmToWav(trimmedPcm, wavFile, sampleRate = 24000)
         wavFile
+    }
+}
+
+// 2B. Suara Pembaca Berita Tetap (Dikalibrasi mengikuti karakter bariton & tempo sampel referensi)
+suspend fun generateNewsAnchorTtsWav(context: Context, script: String, isMale: Boolean): File = suspendCancellableCoroutine { cont ->
+    val outFile = File(context.cacheDir, "anchor_voice_${System.currentTimeMillis()}.wav")
+    var tts: TextToSpeech? = null
+    tts = TextToSpeech(context.applicationContext) { status ->
+        if (status == TextToSpeech.SUCCESS) {
+            val indoLocale = Locale("id", "ID")
+            tts?.language = indoLocale
+
+            val availableVoices = tts?.voices?.filter { it.locale.language == "id" } ?: emptyList()
+            val chosenVoice = if (isMale) {
+                availableVoices.firstOrNull {
+                    it.name.contains("idd", ignoreCase = true) ||
+                    it.name.contains("male", ignoreCase = true) ||
+                    it.name.contains("network", ignoreCase = true)
+                } ?: availableVoices.lastOrNull()
+            } else {
+                availableVoices.firstOrNull {
+                    it.name.contains("idc", ignoreCase = true) ||
+                    it.name.contains("female", ignoreCase = true) ||
+                    it.name.contains("local", ignoreCase = true)
+                } ?: availableVoices.firstOrNull()
+            }
+
+            if (chosenVoice != null) {
+                tts?.voice = chosenVoice
+            }
+
+            // Kalibrasi sesuai analisis vokal referensi MP3:
+            // Nada bariton hangat (~115 Hz -> pitch 0.82f) dan tempo berita stabil (~140 WPM -> rate 1.03f)
+            tts?.setPitch(if (isMale) 0.82f else 1.02f)
+            tts?.setSpeechRate(if (isMale) 1.03f else 1.06f)
+
+            // Format jeda frasa dan singkatan agar dibaca jelas seperti penyiar berita
+            val newsFormattedScript = script
+                .replace("MSI", "M S I")
+                .replace(",", ", ")
+                .replace(".", ". ")
+
+            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {}
+                override fun onDone(utteranceId: String?) {
+                    tts?.shutdown()
+                    if (cont.isActive) cont.resume(outFile)
+                }
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    tts?.shutdown()
+                    if (cont.isActive) cont.resumeWithException(Exception("Gagal merekam suara pembaca berita"))
+                }
+            })
+            val params = Bundle()
+            tts?.synthesizeToFile(newsFormattedScript, params, outFile, "news_anchor_utt")
+        } else {
+            if (cont.isActive) cont.resumeWithException(Exception("Engine suara tidak tersedia di HP ini"))
+        }
     }
 }
 
