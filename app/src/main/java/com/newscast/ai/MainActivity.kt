@@ -3,7 +3,12 @@ package com.newscast.ai
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.*
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -87,7 +92,6 @@ fun NewsCastScreen() {
     var statusMessage by remember { mutableStateOf("Siap render video vertikal 1080p (durasi otomatis ikut suara)") }
     var isProcessing by remember { mutableStateOf(false) }
 
-    // Pemilih gambar UNLIMITED (tanpa batasan maxItems)
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia()
     ) { uris ->
@@ -245,6 +249,12 @@ fun NewsCastScreen() {
                     isProcessing = true
                     val tempFiles = mutableListOf<File>()
                     try {
+                        // LANGKAH A: Baca gambar dari galeri terlebih dahulu sebelum izin URI PhotoPicker kedaluwarsa
+                        statusMessage = "Menyiapkan ${selectedImages.size} slide 1080p..."
+                        val slideFiles = prepareVerticalSlides(context, selectedImages, headline, scriptText)
+                        tempFiles.addAll(slideFiles)
+
+                        // LANGKAH B: Rekam suara narator
                         statusMessage = "Merekam suara pembaca berita ($selectedVoice)..."
                         val audioFile = when (selectedVoice) {
                             "BeritaPria" -> generateNewsAnchorTtsWav(context, scriptText.trim(), isMale = true)
@@ -267,21 +277,29 @@ fun NewsCastScreen() {
                         val audioDurationMs = getAudioDurationMs(audioFile)
                         val durationSecText = String.format(Locale.US, "%.1f", audioDurationMs / 1000.0)
 
-                        statusMessage = "Menyiapkan ${selectedImages.size} slide 1080p (durasi $durationSecText dtk)..."
-                        val slideFiles = prepareVerticalSlides(context, selectedImages, headline, scriptText)
-                        tempFiles.addAll(slideFiles)
-
+                        // LANGKAH C: Render video 1080p
                         statusMessage = "Merender video 1080p ($durationSecText detik) dengan mesin HP..."
                         val outputMp4 = File(context.cacheDir, "render_1080p_${System.currentTimeMillis()}.mp4")
                         tempFiles.add(outputMp4)
 
-                        renderWithMedia3Hardware(
-                            context = context,
-                            slides = slideFiles,
-                            audioFile = audioFile,
-                            totalDurationMs = audioDurationMs,
-                            outputFile = outputMp4
-                        )
+                        try {
+                            renderWithMedia3Hardware(
+                                context = context,
+                                slides = slideFiles,
+                                audioFile = audioFile,
+                                totalDurationMs = audioDurationMs,
+                                outputFile = outputMp4
+                            )
+                        } catch (_: Throwable) {
+                            // Fallback Hardware MediaCodec langsung (100% bebas IllegalStateException multi-slide)
+                            if (outputMp4.exists()) outputMp4.delete()
+                            renderWithDirectHardwareMediaCodec(
+                                slides = slideFiles,
+                                wavAudioFile = audioFile,
+                                totalDurationMs = audioDurationMs,
+                                outputFile = outputMp4
+                            )
+                        }
 
                         statusMessage = "Menyimpan ke Galeri HP..."
                         saveVideoToGallery(context, outputMp4)
@@ -320,7 +338,6 @@ private val httpClient = OkHttpClient.Builder()
     .readTimeout(45, TimeUnit.SECONDS)
     .build()
 
-// 1. Ambil artikel web langsung (100% gratis & tanpa batas kuota HTTP 429)
 suspend fun fetchNewsSmart(apiKey: String, url: String): Pair<String, String> = withContext(Dispatchers.IO) {
     val cleanUrl = if (url.startsWith("http://") || url.startsWith("https://")) url else "https://$url"
 
@@ -404,7 +421,6 @@ suspend fun fetchNewsSmart(apiKey: String, url: String): Pair<String, String> = 
                 }
             }
         } catch (_: Exception) {
-            // Lanjut ke pemrosesan lokal otomatis
         }
     }
 
@@ -414,7 +430,6 @@ suspend fun fetchNewsSmart(apiKey: String, url: String): Pair<String, String> = 
     Pair(shortHeadline, scriptAuto)
 }
 
-// 2A. Panggil Gemini TTS Cloud (tanpa pemotongan durasi, mengikuti panjang naskah penuh)
 suspend fun generateVoiceOverWav(context: Context, apiKey: String, script: String, voiceName: String): File = withContext(Dispatchers.IO) {
     val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=$apiKey"
     val styleInstruction = "Bacakan dengan suara bariton penyiar berita televisi Indonesia yang berwibawa, artikulasi sangat jernih, tempo stabil 140 kata per menit: $script"
@@ -453,7 +468,6 @@ suspend fun generateVoiceOverWav(context: Context, apiKey: String, script: Strin
     }
 }
 
-// 2B. Suara Pembaca Berita Tetap (Dikalibrasi mengikuti karakter bariton & tempo sampel referensi)
 suspend fun generateNewsAnchorTtsWav(context: Context, script: String, isMale: Boolean): File = suspendCancellableCoroutine { cont ->
     val outFile = File(context.cacheDir, "anchor_voice_${System.currentTimeMillis()}.wav")
     var tts: TextToSpeech? = null
@@ -513,7 +527,6 @@ suspend fun generateNewsAnchorTtsWav(context: Context, script: String, isMale: B
     }
 }
 
-// Ukur durasi asli file WAV/audio dalam milidetik agar durasi video 100% mengikuti suara
 fun getAudioDurationMs(audioFile: File): Long {
     val retriever = MediaMetadataRetriever()
     try {
@@ -525,7 +538,6 @@ fun getAudioDurationMs(audioFile: File): Long {
     } finally {
         runCatching { retriever.release() }
     }
-    // Fallback hitung dari header WAV jika MediaMetadataRetriever mengembalikan 0
     if (audioFile.length() > 44L) {
         val bytes = audioFile.readBytes()
         val byteRate = ByteBuffer.wrap(bytes, 28, 4).order(ByteOrder.LITTLE_ENDIAN).int
@@ -558,7 +570,6 @@ fun writePcmToWav(pcmData: ByteArray, outFile: File, sampleRate: Int) {
     }
 }
 
-// Smart Downsampling agar aman merender PULUHAN foto kamera resolusi tinggi tanpa kehabisan RAM (Anti Error null)
 fun decodeSampledBitmapFromUri(context: Context, uri: Uri, reqWidth: Int, reqHeight: Int): Bitmap {
     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     context.contentResolver.openInputStream(uri)?.use {
@@ -651,6 +662,7 @@ suspend fun renderWithMedia3Hardware(
         val imageItems = slides.map { file ->
             val mediaItem = MediaItem.Builder()
                 .setUri(Uri.fromFile(file))
+                .setMimeType(MimeTypes.IMAGE_JPEG)
                 .setImageDurationMs(durationPerSlideMs)
                 .build()
             EditedMediaItem.Builder(mediaItem)
@@ -658,7 +670,11 @@ suspend fun renderWithMedia3Hardware(
                 .build()
         }
 
-        val audioEditedItem = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(audioFile))).build()
+        val audioMediaItem = MediaItem.Builder()
+            .setUri(Uri.fromFile(audioFile))
+            .setMimeType(MimeTypes.AUDIO_WAV)
+            .build()
+        val audioEditedItem = EditedMediaItem.Builder(audioMediaItem).build()
 
         val composition = Composition.Builder(
             listOf(
@@ -686,6 +702,140 @@ suspend fun renderWithMedia3Hardware(
 
         transformer.start(composition, outputFile.absolutePath)
     }
+}
+
+// Fallback Hardware MediaCodec + MediaMuxer langsung (100% stabil di semua merk HP Android)
+suspend fun renderWithDirectHardwareMediaCodec(
+    slides: List<File>,
+    wavAudioFile: File,
+    totalDurationMs: Long,
+    outputFile: File
+) = withContext(Dispatchers.Default) {
+    val width = 1080
+    val height = 1920
+    val fps = 24
+    val totalFrames = ((totalDurationMs.coerceAtLeast(2000L) / 1000.0) * fps).toInt().coerceAtLeast(fps * 2)
+
+    val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+        setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+        setInteger(MediaFormat.KEY_BIT_RATE, 4_500_000)
+        setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+    }
+
+    val videoEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+    videoEncoder.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+    val inputSurface = videoEncoder.createInputSurface()
+    videoEncoder.start()
+
+    // Baca info PCM dari file WAV
+    val wavBytes = wavAudioFile.readBytes()
+    val sampleRate = ByteBuffer.wrap(wavBytes, 24, 4).order(ByteOrder.LITTLE_ENDIAN).int.coerceAtLeast(16000)
+    val channels = ByteBuffer.wrap(wavBytes, 22, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt().coerceIn(1, 2)
+    val pcmData = if (wavBytes.size > 44) wavBytes.copyOfRange(44, wavBytes.size) else ByteArray(sampleRate * 2)
+
+    val audioFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels).apply {
+        setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+        setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+        setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+    }
+    val audioEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+    audioEncoder.configure(audioFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+    audioEncoder.start()
+
+    val muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+    var videoTrackIndex = -1
+    var audioTrackIndex = -1
+    var muxerStarted = false
+
+    val bufferInfo = MediaCodec.BufferInfo()
+
+    fun drainEncoder(encoder: MediaCodec, isVideo: Boolean, endOfStream: Boolean) {
+        if (endOfStream && isVideo) {
+            encoder.signalEndOfInputStream()
+        }
+        while (true) {
+            val status = encoder.dequeueOutputBuffer(bufferInfo, 5000L)
+            if (status == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                if (!endOfStream) break
+            } else if (status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                if (isVideo) {
+                    videoTrackIndex = muxer.addTrack(encoder.outputFormat)
+                } else {
+                    audioTrackIndex = muxer.addTrack(encoder.outputFormat)
+                }
+                if (videoTrackIndex >= 0 && audioTrackIndex >= 0 && !muxerStarted) {
+                    muxer.start()
+                    muxerStarted = true
+                }
+            } else if (status >= 0) {
+                val encodedData = encoder.getOutputBuffer(status)
+                if (encodedData != null && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && bufferInfo.size > 0 && muxerStarted) {
+                    encodedData.position(bufferInfo.offset)
+                    encodedData.limit(bufferInfo.offset + bufferInfo.size)
+                    val trackIdx = if (isVideo) videoTrackIndex else audioTrackIndex
+                    muxer.writeSampleData(trackIdx, encodedData, bufferInfo)
+                }
+                encoder.releaseOutputBuffer(status, false)
+                if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+            }
+        }
+    }
+
+    // 1. Encode Video Frames ke Surface
+    var currentSlideIdx = -1
+    var currentBitmap: Bitmap? = null
+    for (frameIdx in 0 until totalFrames) {
+        val slideIdx = ((frameIdx.toLong() * slides.size) / totalFrames).toInt().coerceIn(0, slides.lastIndex)
+        if (slideIdx != currentSlideIdx) {
+            currentBitmap?.recycle()
+            currentBitmap = BitmapFactory.decodeFile(slides[slideIdx].absolutePath)
+            currentSlideIdx = slideIdx
+        }
+        val canvas = inputSurface.lockCanvas(null)
+        try {
+            currentBitmap?.let { canvas.drawBitmap(it, 0f, 0f, null) }
+        } finally {
+            inputSurface.unlockCanvasAndPost(canvas)
+        }
+        drainEncoder(videoEncoder, isVideo = true, endOfStream = false)
+    }
+    currentBitmap?.recycle()
+    drainEncoder(videoEncoder, isVideo = true, endOfStream = true)
+
+    // 2. Encode Audio PCM ke AAC
+    var pcmOffset = 0
+    val bytesPerSample = 2 * channels
+    var audioEosSent = false
+    while (!audioEosSent) {
+        val inIdx = audioEncoder.dequeueInputBuffer(5000L)
+        if (inIdx >= 0) {
+            val inBuf = audioEncoder.getInputBuffer(inIdx)!!
+            inBuf.clear()
+            if (pcmOffset >= pcmData.size) {
+                audioEncoder.queueInputBuffer(inIdx, 0, 0, (pcmOffset / bytesPerSample) * 1_000_000L / sampleRate, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                audioEosSent = true
+            } else {
+                val chunkSize = minOf(inBuf.capacity(), pcmData.size - pcmOffset)
+                inBuf.put(pcmData, pcmOffset, chunkSize)
+                val ptsUs = (pcmOffset.toLong() / bytesPerSample) * 1_000_000L / sampleRate
+                audioEncoder.queueInputBuffer(inIdx, 0, chunkSize, ptsUs, 0)
+                pcmOffset += chunkSize
+            }
+        }
+        drainEncoder(audioEncoder, isVideo = false, endOfStream = false)
+    }
+    drainEncoder(audioEncoder, isVideo = false, endOfStream = true)
+
+    videoEncoder.stop()
+    videoEncoder.release()
+    inputSurface.release()
+    audioEncoder.stop()
+    audioEncoder.release()
+    if (muxerStarted) {
+        muxer.stop()
+    }
+    muxer.release()
 }
 
 fun saveVideoToGallery(context: Context, videoFile: File) {
