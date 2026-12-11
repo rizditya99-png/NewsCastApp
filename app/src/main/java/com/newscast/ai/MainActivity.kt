@@ -3,6 +3,7 @@ package com.newscast.ai
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.*
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -83,15 +84,20 @@ fun NewsCastScreen() {
         mutableStateOf(prefs.getString("selected_voice", "BeritaPria") ?: "BeritaPria")
     }
     var selectedImages by remember { mutableStateOf<List<Uri>>(emptyList()) }
-    var statusMessage by remember { mutableStateOf("Siap membuat video vertikal 1080p (15 detik)") }
+    var statusMessage by remember { mutableStateOf("Siap render video vertikal 1080p (durasi otomatis ikut suara)") }
     var isProcessing by remember { mutableStateOf(false) }
 
+    // Pemilih gambar UNLIMITED (tanpa batasan maxItems)
     val imagePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 6)
+        contract = ActivityResultContracts.PickMultipleVisualMedia()
     ) { uris ->
         if (uris.isNotEmpty()) {
-            selectedImages = uris
+            selectedImages = selectedImages + uris
         }
+    }
+
+    val wordCount = remember(scriptText) {
+        scriptText.trim().split(Regex("\\s+")).filter { it.isNotBlank() }.size
     }
 
     Column(
@@ -140,9 +146,9 @@ fun NewsCastScreen() {
                         val (title, script) = fetchNewsSmart(apiKey.trim(), newsUrl.trim())
                         headline = title
                         scriptText = script
-                        statusMessage = "Naskah 15 detik siap! Pilih gambar lalu render."
+                        statusMessage = "Naskah siap! Pilih gambar (unlimited) lalu render."
                     } catch (e: Exception) {
-                        statusMessage = "Gagal ambil berita: ${e.message}"
+                        statusMessage = "Gagal ambil berita: ${e.message ?: e.javaClass.simpleName}"
                     } finally {
                         isProcessing = false
                     }
@@ -151,7 +157,7 @@ fun NewsCastScreen() {
             enabled = !isProcessing,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text("1. Buat Naskah 15 Detik dari Link")
+            Text("1. Buat Naskah Otomatis dari Link")
         }
 
         OutlinedTextField(
@@ -165,7 +171,7 @@ fun NewsCastScreen() {
         OutlinedTextField(
             value = scriptText,
             onValueChange = { scriptText = it },
-            label = { Text("Naskah Voice Over (28-35 Kata)") },
+            label = { Text("Naskah Voice Over ($wordCount kata • Durasi otomatis ikut panjang teks)") },
             modifier = Modifier.fillMaxWidth(),
             minLines = 3
         )
@@ -205,14 +211,28 @@ fun NewsCastScreen() {
             }
         }
 
-        OutlinedButton(
-            onClick = {
-                imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-            },
-            enabled = !isProcessing,
-            modifier = Modifier.fillMaxWidth()
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("2. Pilih Gambar Berita (${selectedImages.size} gambar dipilih)")
+            OutlinedButton(
+                onClick = {
+                    imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                },
+                enabled = !isProcessing,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("2. Pilih/Tambah Gambar (${selectedImages.size} dipilih)")
+            }
+
+            if (selectedImages.isNotEmpty()) {
+                OutlinedButton(
+                    onClick = { selectedImages = emptyList() },
+                    enabled = !isProcessing
+                ) {
+                    Text("Reset")
+                }
+            }
         }
 
         Button(
@@ -223,6 +243,7 @@ fun NewsCastScreen() {
                 }
                 scope.launch {
                     isProcessing = true
+                    val tempFiles = mutableListOf<File>()
                     try {
                         statusMessage = "Merekam suara pembaca berita ($selectedVoice)..."
                         val audioFile = when (selectedVoice) {
@@ -241,22 +262,37 @@ fun NewsCastScreen() {
                                 }
                             }
                         }
+                        tempFiles.add(audioFile)
 
-                        statusMessage = "Menyiapkan slide 1080x1920..."
+                        val audioDurationMs = getAudioDurationMs(audioFile)
+                        val durationSecText = String.format(Locale.US, "%.1f", audioDurationMs / 1000.0)
+
+                        statusMessage = "Menyiapkan ${selectedImages.size} slide 1080p (durasi $durationSecText dtk)..."
                         val slideFiles = prepareVerticalSlides(context, selectedImages, headline, scriptText)
+                        tempFiles.addAll(slideFiles)
 
-                        statusMessage = "Merender video 1080p dengan mesin HP..."
+                        statusMessage = "Merender video 1080p ($durationSecText detik) dengan mesin HP..."
                         val outputMp4 = File(context.cacheDir, "render_1080p_${System.currentTimeMillis()}.mp4")
-                        renderWithMedia3Hardware(context, slideFiles, audioFile, outputMp4)
+                        tempFiles.add(outputMp4)
+
+                        renderWithMedia3Hardware(
+                            context = context,
+                            slides = slideFiles,
+                            audioFile = audioFile,
+                            totalDurationMs = audioDurationMs,
+                            outputFile = outputMp4
+                        )
 
                         statusMessage = "Menyimpan ke Galeri HP..."
                         saveVideoToGallery(context, outputMp4)
 
-                        statusMessage = "SELESAI! Video 1080p tersimpan di Galeri (Movies/NewsCastAI)."
+                        statusMessage = "SELESAI! Video 1080p ($durationSecText detik) tersimpan di Galeri (Movies/NewsCastAI)."
                         Toast.makeText(context, "Video berhasil disimpan ke Galeri!", Toast.LENGTH_LONG).show()
-                    } catch (e: Exception) {
-                        statusMessage = "Error render: ${e.message}"
+                    } catch (e: Throwable) {
+                        val detail = e.message ?: e.cause?.message ?: e.javaClass.simpleName
+                        statusMessage = "Error render: $detail"
                     } finally {
+                        tempFiles.forEach { runCatching { it.delete() } }
                         isProcessing = false
                     }
                 }
@@ -264,7 +300,7 @@ fun NewsCastScreen() {
             enabled = !isProcessing,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text("3. Render 1080p (Mesin HP) & Simpan ke Galeri")
+            Text("3. Render 1080p (Ikut Durasi Suara) & Simpan")
         }
 
         if (isProcessing) {
@@ -284,7 +320,7 @@ private val httpClient = OkHttpClient.Builder()
     .readTimeout(45, TimeUnit.SECONDS)
     .build()
 
-// 1. Ambil artikel web langsung (100% gratis & tanpa batas kuota HTTP 429!)
+// 1. Ambil artikel web langsung (100% gratis & tanpa batas kuota HTTP 429)
 suspend fun fetchNewsSmart(apiKey: String, url: String): Pair<String, String> = withContext(Dispatchers.IO) {
     val cleanUrl = if (url.startsWith("http://") || url.startsWith("https://")) url else "https://$url"
 
@@ -298,7 +334,6 @@ suspend fun fetchNewsSmart(apiKey: String, url: String): Pair<String, String> = 
         resp.body?.string() ?: throw Exception("Halaman web kosong")
     }
 
-    // Ekstrak judul dari tag <title> atau <h1>
     val rawTitleMatch = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         .find(htmlBody)?.groupValues?.get(1) ?: "BERITA TERKINI"
     val cleanFullTitle = Html.fromHtml(rawTitleMatch, Html.FROM_HTML_MODE_LEGACY).toString()
@@ -308,12 +343,11 @@ suspend fun fetchNewsSmart(apiKey: String, url: String): Pair<String, String> = 
 
     val shortHeadline = cleanFullTitle.split(Regex("\\s+")).take(4).joinToString(" ").ifBlank { "BERITA TERKINI" }
 
-    // Ekstrak paragraf berita dari tag <p>
     val paragraphs = Regex("<p[^>]*>(.*?)</p>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         .findAll(htmlBody)
         .map { Html.fromHtml(it.groupValues[1], Html.FROM_HTML_MODE_LEGACY).toString().replace(Regex("\\s+"), " ").trim() }
         .filter { it.length > 45 && !it.contains("Baca juga", ignoreCase = true) && !it.contains("Copyright", ignoreCase = true) }
-        .take(5)
+        .take(6)
         .toList()
 
     val articleSnippet = if (paragraphs.isNotEmpty()) {
@@ -322,20 +356,18 @@ suspend fun fetchNewsSmart(apiKey: String, url: String): Pair<String, String> = 
         cleanFullTitle
     }
 
-    // Jika API Key diisi, coba rapikan dengan Gemini standar (tanpa google_search agar hemat kuota);
-    // jika kuota habis/kosong, langsung susun otomatis di HP secara instan!
     if (apiKey.isNotBlank()) {
         try {
             val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=$apiKey"
             val prompt = """
-                Rangkum teks berita berikut menjadi narasi pembawa berita Bahasa Indonesia untuk DURASI TEPAT 15 DETIK (28 sampai 34 kata saja).
+                Rangkum teks berita berikut menjadi narasi pembawa berita Bahasa Indonesia yang padat dan menarik (sekitar 30-45 kata).
                 Teks berita:
                 Judul: $cleanFullTitle
-                Isi: ${articleSnippet.take(1500)}
+                Isi: ${articleSnippet.take(1800)}
                 
                 Format wajib:
                 JUDUL: [Maksimal 4 kata]
-                NASKAH: [28-34 kata tanpa tanda bintang atau kurung]
+                NASKAH: [30-45 kata tanpa tanda bintang atau kurung]
             """.trimIndent()
 
             val bodyJson = JSONObject().apply {
@@ -372,18 +404,17 @@ suspend fun fetchNewsSmart(apiKey: String, url: String): Pair<String, String> = 
                 }
             }
         } catch (_: Exception) {
-            // Lanjut ke pemrosesan lokal otomatis di bawah
+            // Lanjut ke pemrosesan lokal otomatis
         }
     }
 
-    // Pemrosesan Lokal Otomatis (100% Gratis & Tanpa Batas Kuota): ambil 30-34 kata pembuka inti berita
     val combinedText = "$cleanFullTitle. $articleSnippet"
     val words = combinedText.split(Regex("\\s+")).filter { it.isNotBlank() }
-    val script32Words = words.take(32).joinToString(" ").trimEnd(',', ';', ':') + "."
-    Pair(shortHeadline, script32Words)
+    val scriptAuto = words.take(38).joinToString(" ").trimEnd(',', ';', ':') + "."
+    Pair(shortHeadline, scriptAuto)
 }
 
-// 2A. Panggil Gemini TTS Cloud
+// 2A. Panggil Gemini TTS Cloud (tanpa pemotongan durasi, mengikuti panjang naskah penuh)
 suspend fun generateVoiceOverWav(context: Context, apiKey: String, script: String, voiceName: String): File = withContext(Dispatchers.IO) {
     val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=$apiKey"
     val styleInstruction = "Bacakan dengan suara bariton penyiar berita televisi Indonesia yang berwibawa, artikulasi sangat jernih, tempo stabil 140 kata per menit: $script"
@@ -416,11 +447,8 @@ suspend fun generateVoiceOverWav(context: Context, apiKey: String, script: Strin
             .getJSONObject(0).getJSONObject("inlineData").getString("data")
 
         val pcmBytes = Base64.decode(base64Audio, Base64.DEFAULT)
-        val maxBytes = 24000 * 2 * 15
-        val trimmedPcm = if (pcmBytes.size > maxBytes) pcmBytes.copyOfRange(0, maxBytes) else pcmBytes
-
         val wavFile = File(context.cacheDir, "voiceover_${System.currentTimeMillis()}.wav")
-        writePcmToWav(trimmedPcm, wavFile, sampleRate = 24000)
+        writePcmToWav(pcmBytes, wavFile, sampleRate = 24000)
         wavFile
     }
 }
@@ -465,7 +493,11 @@ suspend fun generateNewsAnchorTtsWav(context: Context, script: String, isMale: B
                 override fun onStart(utteranceId: String?) {}
                 override fun onDone(utteranceId: String?) {
                     tts?.shutdown()
-                    if (cont.isActive) cont.resume(outFile)
+                    if (!outFile.exists() || outFile.length() <= 44L) {
+                        if (cont.isActive) cont.resumeWithException(Exception("File suara TTS kosong, pastikan paket suara Bahasa Indonesia aktif di Setelan HP"))
+                    } else {
+                        if (cont.isActive) cont.resume(outFile)
+                    }
                 }
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
@@ -479,6 +511,29 @@ suspend fun generateNewsAnchorTtsWav(context: Context, script: String, isMale: B
             if (cont.isActive) cont.resumeWithException(Exception("Engine suara tidak tersedia di HP ini"))
         }
     }
+}
+
+// Ukur durasi asli file WAV/audio dalam milidetik agar durasi video 100% mengikuti suara
+fun getAudioDurationMs(audioFile: File): Long {
+    val retriever = MediaMetadataRetriever()
+    try {
+        retriever.setDataSource(audioFile.absolutePath)
+        val durStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+        val dur = durStr?.toLongOrNull() ?: 0L
+        if (dur > 500L) return dur
+    } catch (_: Exception) {
+    } finally {
+        runCatching { retriever.release() }
+    }
+    // Fallback hitung dari header WAV jika MediaMetadataRetriever mengembalikan 0
+    if (audioFile.length() > 44L) {
+        val bytes = audioFile.readBytes()
+        val byteRate = ByteBuffer.wrap(bytes, 28, 4).order(ByteOrder.LITTLE_ENDIAN).int
+        if (byteRate > 0) {
+            return ((audioFile.length() - 44L) * 1000L / byteRate).coerceAtLeast(3000L)
+        }
+    }
+    return 15_000L
 }
 
 fun writePcmToWav(pcmData: ByteArray, outFile: File, sampleRate: Int) {
@@ -503,13 +558,38 @@ fun writePcmToWav(pcmData: ByteArray, outFile: File, sampleRate: Int) {
     }
 }
 
+// Smart Downsampling agar aman merender PULUHAN foto kamera resolusi tinggi tanpa kehabisan RAM (Anti Error null)
+fun decodeSampledBitmapFromUri(context: Context, uri: Uri, reqWidth: Int, reqHeight: Int): Bitmap {
+    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.contentResolver.openInputStream(uri)?.use {
+        BitmapFactory.decodeStream(it, null, options)
+    }
+
+    var inSampleSize = 1
+    if (options.outHeight > reqHeight || options.outWidth > reqWidth) {
+        val halfHeight = options.outHeight / 2
+        val halfWidth = options.outWidth / 2
+        while ((halfHeight / inSampleSize) >= reqHeight && (halfWidth / inSampleSize) >= reqWidth) {
+            inSampleSize *= 2
+        }
+    }
+
+    val decodeOptions = BitmapFactory.Options().apply {
+        this.inSampleSize = inSampleSize
+        this.inPreferredConfig = Bitmap.Config.ARGB_8888
+    }
+
+    return context.contentResolver.openInputStream(uri)?.use {
+        BitmapFactory.decodeStream(it, null, decodeOptions)
+    } ?: throw Exception("Gagal memuat salah satu gambar dari galeri")
+}
+
 suspend fun prepareVerticalSlides(context: Context, uris: List<Uri>, headline: String, script: String): List<File> = withContext(Dispatchers.IO) {
-    val words = script.split(" ")
-    val chunkSize = (words.size / uris.size).coerceAtLeast(1)
+    val words = script.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+    val chunkSize = (words.size.toFloat() / uris.size).let { kotlin.math.ceil(it.toDouble()).toInt() }.coerceAtLeast(1)
 
     uris.mapIndexed { index, uri ->
-        val srcBitmap = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
-            ?: throw Exception("Gagal membaca gambar")
+        val srcBitmap = decodeSampledBitmapFromUri(context, uri, 1080, 1440)
 
         val outBitmap = Bitmap.createBitmap(1080, 1920, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(outBitmap)
@@ -536,7 +616,7 @@ suspend fun prepareVerticalSlides(context: Context, uris: List<Uri>, headline: S
         canvas.drawText(headline.uppercase().take(28), 60f, 245f, paintText)
 
         val startIdx = index * chunkSize
-        val endIdx = if (index == uris.lastIndex) words.size else minOf(startIdx + chunkSize, words.size)
+        val endIdx = minOf(startIdx + chunkSize, words.size)
         val subText = if (startIdx < words.size) words.subList(startIdx, endIdx).joinToString(" ") else ""
 
         if (subText.isNotBlank()) {
@@ -550,7 +630,7 @@ suspend fun prepareVerticalSlides(context: Context, uris: List<Uri>, headline: S
         }
 
         val slideFile = File(context.cacheDir, "slide_${index}_${System.currentTimeMillis()}.jpg")
-        FileOutputStream(slideFile).use { outBitmap.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+        FileOutputStream(slideFile).use { outBitmap.compress(Bitmap.CompressFormat.JPEG, 90, it) }
         srcBitmap.recycle()
         outBitmap.recycle()
         slideFile
@@ -561,44 +641,51 @@ suspend fun renderWithMedia3Hardware(
     context: Context,
     slides: List<File>,
     audioFile: File,
+    totalDurationMs: Long,
     outputFile: File
-) = suspendCancellableCoroutine { continuation ->
-    val durationPerSlideUs = (15_000_000L / slides.size)
+) = withContext(Dispatchers.Main) {
+    suspendCancellableCoroutine { continuation ->
+        val safeTotalMs = totalDurationMs.coerceAtLeast(2000L)
+        val durationPerSlideMs = (safeTotalMs / slides.size).coerceAtLeast(500L)
 
-    val imageItems = slides.map { file ->
-        val mediaItem = MediaItem.Builder()
-            .setUri(Uri.fromFile(file))
-            .setImageDurationMs(durationPerSlideUs / 1000L)
+        val imageItems = slides.map { file ->
+            val mediaItem = MediaItem.Builder()
+                .setUri(Uri.fromFile(file))
+                .setImageDurationMs(durationPerSlideMs)
+                .build()
+            EditedMediaItem.Builder(mediaItem)
+                .setFrameRate(30)
+                .build()
+        }
+
+        val audioEditedItem = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(audioFile))).build()
+
+        val composition = Composition.Builder(
+            listOf(
+                EditedMediaItemSequence(imageItems),
+                EditedMediaItemSequence(listOf(audioEditedItem))
+            )
+        ).build()
+
+        val transformer = Transformer.Builder(context)
+            .setVideoMimeType(MimeTypes.VIDEO_H264)
+            .setAudioMimeType(MimeTypes.AUDIO_AAC)
+            .addListener(object : Transformer.Listener {
+                override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                    if (continuation.isActive) continuation.resume(Unit)
+                }
+
+                override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) {
+                    if (continuation.isActive) {
+                        val reason = exportException.message ?: "Media3 ErrorCode ${exportException.errorCode}"
+                        continuation.resumeWithException(Exception(reason, exportException))
+                    }
+                }
+            })
             .build()
-        EditedMediaItem.Builder(mediaItem)
-            .setFrameRate(30)
-            .build()
+
+        transformer.start(composition, outputFile.absolutePath)
     }
-
-    val audioEditedItem = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(audioFile))).build()
-
-    val composition = Composition.Builder(
-        listOf(
-            EditedMediaItemSequence(imageItems),
-            EditedMediaItemSequence(listOf(audioEditedItem))
-        )
-    ).build()
-
-    val transformer = Transformer.Builder(context)
-        .setVideoMimeType(MimeTypes.VIDEO_H264)
-        .setAudioMimeType(MimeTypes.AUDIO_AAC)
-        .addListener(object : Transformer.Listener {
-            override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                if (continuation.isActive) continuation.resume(Unit)
-            }
-
-            override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) {
-                if (continuation.isActive) continuation.resumeWithException(exportException)
-            }
-        })
-        .build()
-
-    transformer.start(composition, outputFile.absolutePath)
 }
 
 fun saveVideoToGallery(context: Context, videoFile: File) {
