@@ -5,11 +5,18 @@ import android.content.Context
 import android.graphics.*
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
-import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.net.Uri
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLExt
+import android.opengl.EGLSurface
+import android.opengl.GLES20
+import android.opengl.GLUtils
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -18,6 +25,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.text.Html
 import android.util.Base64
+import android.view.Surface
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -29,19 +37,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MimeTypes
-import androidx.media3.transformer.Composition
-import androidx.media3.transformer.EditedMediaItem
-import androidx.media3.transformer.EditedMediaItemSequence
-import androidx.media3.transformer.ExportException
-import androidx.media3.transformer.ExportResult
-import androidx.media3.transformer.Transformer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -56,6 +57,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.FloatBuffer
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -88,9 +90,11 @@ fun NewsCastScreen() {
     var selectedVoice by remember {
         mutableStateOf(prefs.getString("selected_voice", "BeritaPria") ?: "BeritaPria")
     }
+    var is4K by remember { mutableStateOf(prefs.getBoolean("render_4k", false)) }
     var selectedImages by remember { mutableStateOf<List<Uri>>(emptyList()) }
-    var statusMessage by remember { mutableStateOf("Siap render video vertikal 1080p (durasi otomatis ikut suara)") }
+    var statusMessage by remember { mutableStateOf("Siap render cepat GPU (durasi otomatis ikut suara)") }
     var isProcessing by remember { mutableStateOf(false) }
+    var renderProgress by remember { mutableFloatStateOf(0f) }
 
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia()
@@ -112,7 +116,7 @@ fun NewsCastScreen() {
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
-            text = "NewsCast AI (Hardware Render 1080p)",
+            text = "NewsCast AI (GPU Ultra-Fast Render)",
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold
         )
@@ -145,11 +149,13 @@ fun NewsCastScreen() {
                 }
                 scope.launch {
                     isProcessing = true
+                    renderProgress = 0.2f
                     statusMessage = "Mengambil inti berita dari web..."
                     try {
                         val (title, script) = fetchNewsSmart(apiKey.trim(), newsUrl.trim())
                         headline = title
                         scriptText = script
+                        renderProgress = 1f
                         statusMessage = "Naskah siap! Pilih gambar (unlimited) lalu render."
                     } catch (e: Exception) {
                         statusMessage = "Gagal ambil berita: ${e.message ?: e.javaClass.simpleName}"
@@ -215,6 +221,25 @@ fun NewsCastScreen() {
             }
         }
 
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(
+                selected = !is4K,
+                onClick = {
+                    is4K = false
+                    prefs.edit().putBoolean("render_4k", false).apply()
+                },
+                label = { Text("1080p Full HD (Super Cepat)") }
+            )
+            FilterChip(
+                selected = is4K,
+                onClick = {
+                    is4K = true
+                    prefs.edit().putBoolean("render_4k", true).apply()
+                },
+                label = { Text("4K Ultra HD (2160×3840)") }
+            )
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -247,15 +272,33 @@ fun NewsCastScreen() {
                 }
                 scope.launch {
                     isProcessing = true
+                    renderProgress = 0.02f
+                    val startTimeMs = System.currentTimeMillis()
                     val tempFiles = mutableListOf<File>()
+                    val targetW = if (is4K) 2160 else 1080
+                    val targetH = if (is4K) 3840 else 1920
+                    val resLabel = if (is4K) "4K" else "1080p"
+
                     try {
-                        // LANGKAH A: Baca gambar dari galeri terlebih dahulu sebelum izin URI PhotoPicker kedaluwarsa
-                        statusMessage = "Menyiapkan ${selectedImages.size} slide 1080p..."
-                        val slideFiles = prepareVerticalSlides(context, selectedImages, headline, scriptText)
+                        // Tahap 1: Siapkan slide (2% -> 35%)
+                        val slideFiles = prepareVerticalSlides(
+                            context = context,
+                            uris = selectedImages,
+                            headline = headline,
+                            script = scriptText,
+                            width = targetW,
+                            height = targetH,
+                            onProgress = { slidePct ->
+                                renderProgress = 0.02f + (slidePct * 0.33f)
+                                val pctInt = (renderProgress * 100).toInt()
+                                statusMessage = "[$pctInt%] Menyiapkan slide $resLabel..."
+                            }
+                        )
                         tempFiles.addAll(slideFiles)
 
-                        // LANGKAH B: Rekam suara narator
-                        statusMessage = "Merekam suara pembaca berita ($selectedVoice)..."
+                        // Tahap 2: Rekam suara (35% -> 55%)
+                        renderProgress = 0.40f
+                        statusMessage = "[40%] Merekam suara pembaca berita ($selectedVoice)..."
                         val audioFile = when (selectedVoice) {
                             "BeritaPria" -> generateNewsAnchorTtsWav(context, scriptText.trim(), isMale = true)
                             "BeritaWanita" -> generateNewsAnchorTtsWav(context, scriptText.trim(), isMale = false)
@@ -266,46 +309,45 @@ fun NewsCastScreen() {
                                     try {
                                         generateVoiceOverWav(context, apiKey.trim(), scriptText.trim(), selectedVoice)
                                     } catch (_: Exception) {
-                                        statusMessage = "Kuota AI penuh, otomatis pakai Penyiar Pria Bariton..."
+                                        statusMessage = "[45%] Kuota AI penuh, beralih ke Penyiar Pria Bariton..."
                                         generateNewsAnchorTtsWav(context, scriptText.trim(), isMale = true)
                                     }
                                 }
                             }
                         }
                         tempFiles.add(audioFile)
+                        renderProgress = 0.55f
 
                         val audioDurationMs = getAudioDurationMs(audioFile)
                         val durationSecText = String.format(Locale.US, "%.1f", audioDurationMs / 1000.0)
 
-                        // LANGKAH C: Render video 1080p
-                        statusMessage = "Merender video 1080p ($durationSecText detik) dengan mesin HP..."
-                        val outputMp4 = File(context.cacheDir, "render_1080p_${System.currentTimeMillis()}.mp4")
+                        // Tahap 3: Render GPU OpenGL + Hardware MediaCodec (55% -> 95%)
+                        val outputMp4 = File(context.cacheDir, "render_${resLabel}_${System.currentTimeMillis()}.mp4")
                         tempFiles.add(outputMp4)
 
-                        try {
-                            renderWithMedia3Hardware(
-                                context = context,
-                                slides = slideFiles,
-                                audioFile = audioFile,
-                                totalDurationMs = audioDurationMs,
-                                outputFile = outputMp4
-                            )
-                        } catch (_: Throwable) {
-                            // Fallback Hardware MediaCodec langsung (100% bebas IllegalStateException multi-slide)
-                            if (outputMp4.exists()) outputMp4.delete()
-                            renderWithDirectHardwareMediaCodec(
-                                slides = slideFiles,
-                                wavAudioFile = audioFile,
-                                totalDurationMs = audioDurationMs,
-                                outputFile = outputMp4
-                            )
-                        }
+                        renderUltraFastOpenGLMediaCodec(
+                            slides = slideFiles,
+                            wavAudioFile = audioFile,
+                            totalDurationMs = audioDurationMs,
+                            width = targetW,
+                            height = targetH,
+                            outputFile = outputMp4,
+                            onProgress = { encodePct ->
+                                renderProgress = 0.55f + (encodePct * 0.40f)
+                                val pctInt = (renderProgress * 100).toInt()
+                                statusMessage = "[$pctInt%] Merender GPU $resLabel ($durationSecText dtk)..."
+                            }
+                        )
 
-                        statusMessage = "Menyimpan ke Galeri HP..."
-                        saveVideoToGallery(context, outputMp4)
+                        // Tahap 4: Simpan ke Galeri (95% -> 100%)
+                        renderProgress = 0.96f
+                        statusMessage = "[96%] Menyimpan video ke Galeri HP..."
+                        saveVideoToGallery(context, outputMp4, resLabel)
 
-                        statusMessage = "SELESAI! Video 1080p ($durationSecText detik) tersimpan di Galeri (Movies/NewsCastAI)."
-                        Toast.makeText(context, "Video berhasil disimpan ke Galeri!", Toast.LENGTH_LONG).show()
+                        renderProgress = 1.0f
+                        val elapsedSec = String.format(Locale.US, "%.1f", (System.currentTimeMillis() - startTimeMs) / 1000.0)
+                        statusMessage = "[100%] SELESAI dalam ${elapsedSec} detik! Video $resLabel ($durationSecText dtk) tersimpan di Galeri."
+                        Toast.makeText(context, "100% Selesai dalam ${elapsedSec} detik!", Toast.LENGTH_LONG).show()
                     } catch (e: Throwable) {
                         val detail = e.message ?: e.cause?.message ?: e.javaClass.simpleName
                         statusMessage = "Error render: $detail"
@@ -318,11 +360,29 @@ fun NewsCastScreen() {
             enabled = !isProcessing,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text("3. Render 1080p (Ikut Durasi Suara) & Simpan")
+            val btnPercent = if (isProcessing) " (${(renderProgress * 100).toInt()}%)" else ""
+            Text("3. Render GPU ${if (is4K) "4K" else "1080p"} & Simpan$btnPercent")
         }
 
-        if (isProcessing) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        if (isProcessing || renderProgress > 0f) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                LinearProgressIndicator(
+                    progress = { renderProgress },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(8.dp)
+                )
+                Text(
+                    text = "${(renderProgress * 100).toInt()}%",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
         }
 
         Text(
@@ -595,36 +655,50 @@ fun decodeSampledBitmapFromUri(context: Context, uri: Uri, reqWidth: Int, reqHei
     } ?: throw Exception("Gagal memuat salah satu gambar dari galeri")
 }
 
-suspend fun prepareVerticalSlides(context: Context, uris: List<Uri>, headline: String, script: String): List<File> = withContext(Dispatchers.IO) {
+suspend fun prepareVerticalSlides(
+    context: Context,
+    uris: List<Uri>,
+    headline: String,
+    script: String,
+    width: Int,
+    height: Int,
+    onProgress: suspend (Float) -> Unit
+): List<File> = withContext(Dispatchers.IO) {
+    val scaleFactor = width / 1080f
     val words = script.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
     val chunkSize = (words.size.toFloat() / uris.size).let { kotlin.math.ceil(it.toDouble()).toInt() }.coerceAtLeast(1)
 
     uris.mapIndexed { index, uri ->
-        val srcBitmap = decodeSampledBitmapFromUri(context, uri, 1080, 1440)
+        val srcBitmap = decodeSampledBitmapFromUri(context, uri, width, (height * 0.75f).toInt())
 
-        val outBitmap = Bitmap.createBitmap(1080, 1920, Bitmap.Config.ARGB_8888)
+        val outBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(outBitmap)
         canvas.drawColor(Color.BLACK)
 
-        val scale = minOf(1080f / srcBitmap.width, 1300f / srcBitmap.height)
-        val drawW = srcBitmap.width * scale
-        val drawH = srcBitmap.height * scale
-        val left = (1080f - drawW) / 2f
-        val top = (1920f - drawH) / 2f - 40f
+        val imgScale = minOf(width.toFloat() / srcBitmap.width, (1300f * scaleFactor) / srcBitmap.height)
+        val drawW = srcBitmap.width * imgScale
+        val drawH = srcBitmap.height * imgScale
+        val left = (width - drawW) / 2f
+        val top = (height - drawH) / 2f - (40f * scaleFactor)
         canvas.drawBitmap(srcBitmap, null, RectF(left, top, left + drawW, top + drawH), Paint(Paint.FILTER_BITMAP_FLAG))
 
         val paintBadge = Paint().apply { color = Color.parseColor("#E11D48") }
-        canvas.drawRoundRect(RectF(60f, 120f, 340f, 180f), 16f, 16f, paintBadge)
+        canvas.drawRoundRect(
+            RectF(60f * scaleFactor, 120f * scaleFactor, 340f * scaleFactor, 180f * scaleFactor),
+            16f * scaleFactor,
+            16f * scaleFactor,
+            paintBadge
+        )
 
         val paintText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = 36f
+            textSize = 36f * scaleFactor
             typeface = Typeface.DEFAULT_BOLD
         }
-        canvas.drawText("NEWS FLASH", 85f, 162f, paintText)
+        canvas.drawText("NEWS FLASH", 85f * scaleFactor, 162f * scaleFactor, paintText)
 
-        paintText.textSize = 48f
-        canvas.drawText(headline.uppercase().take(28), 60f, 245f, paintText)
+        paintText.textSize = 48f * scaleFactor
+        canvas.drawText(headline.uppercase().take(28), 60f * scaleFactor, 245f * scaleFactor, paintText)
 
         val startIdx = index * chunkSize
         val endIdx = minOf(startIdx + chunkSize, words.size)
@@ -632,95 +706,49 @@ suspend fun prepareVerticalSlides(context: Context, uris: List<Uri>, headline: S
 
         if (subText.isNotBlank()) {
             val bgPaint = Paint().apply { color = Color.argb(210, 15, 15, 20) }
-            canvas.drawRoundRect(RectF(50f, 1520f, 1030f, 1740f), 24f, 24f, bgPaint)
-            paintText.textSize = 40f
-            canvas.drawText(subText.take(42), 80f, 1600f, paintText)
+            canvas.drawRoundRect(
+                RectF(50f * scaleFactor, 1520f * scaleFactor, 1030f * scaleFactor, 1740f * scaleFactor),
+                24f * scaleFactor,
+                24f * scaleFactor,
+                bgPaint
+            )
+            paintText.textSize = 40f * scaleFactor
+            canvas.drawText(subText.take(42), 80f * scaleFactor, 1600f * scaleFactor, paintText)
             if (subText.length > 42) {
-                canvas.drawText(subText.drop(42).take(42), 80f, 1665f, paintText)
+                canvas.drawText(subText.drop(42).take(42), 80f * scaleFactor, 1665f * scaleFactor, paintText)
             }
         }
 
         val slideFile = File(context.cacheDir, "slide_${index}_${System.currentTimeMillis()}.jpg")
-        FileOutputStream(slideFile).use { outBitmap.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+        FileOutputStream(slideFile).use { outBitmap.compress(Bitmap.CompressFormat.JPEG, 92, it) }
         srcBitmap.recycle()
         outBitmap.recycle()
+
+        withContext(Dispatchers.Main) {
+            onProgress((index + 1).toFloat() / uris.size)
+        }
         slideFile
     }
 }
 
-suspend fun renderWithMedia3Hardware(
-    context: Context,
-    slides: List<File>,
-    audioFile: File,
-    totalDurationMs: Long,
-    outputFile: File
-) = withContext(Dispatchers.Main) {
-    suspendCancellableCoroutine { continuation ->
-        val safeTotalMs = totalDurationMs.coerceAtLeast(2000L)
-        val durationPerSlideMs = (safeTotalMs / slides.size).coerceAtLeast(500L)
-
-        val imageItems = slides.map { file ->
-            val mediaItem = MediaItem.Builder()
-                .setUri(Uri.fromFile(file))
-                .setMimeType(MimeTypes.IMAGE_JPEG)
-                .setImageDurationMs(durationPerSlideMs)
-                .build()
-            EditedMediaItem.Builder(mediaItem)
-                .setFrameRate(30)
-                .build()
-        }
-
-        val audioMediaItem = MediaItem.Builder()
-            .setUri(Uri.fromFile(audioFile))
-            .setMimeType(MimeTypes.AUDIO_WAV)
-            .build()
-        val audioEditedItem = EditedMediaItem.Builder(audioMediaItem).build()
-
-        val composition = Composition.Builder(
-            listOf(
-                EditedMediaItemSequence(imageItems),
-                EditedMediaItemSequence(listOf(audioEditedItem))
-            )
-        ).build()
-
-        val transformer = Transformer.Builder(context)
-            .setVideoMimeType(MimeTypes.VIDEO_H264)
-            .setAudioMimeType(MimeTypes.AUDIO_AAC)
-            .addListener(object : Transformer.Listener {
-                override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                    if (continuation.isActive) continuation.resume(Unit)
-                }
-
-                override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) {
-                    if (continuation.isActive) {
-                        val reason = exportException.message ?: "Media3 ErrorCode ${exportException.errorCode}"
-                        continuation.resumeWithException(Exception(reason, exportException))
-                    }
-                }
-            })
-            .build()
-
-        transformer.start(composition, outputFile.absolutePath)
-    }
-}
-
-// Fallback Hardware MediaCodec + MediaMuxer langsung (100% stabil di semua merk HP Android)
-suspend fun renderWithDirectHardwareMediaCodec(
+// Mesin Render GPU OpenGL ES + Hardware MediaCodec dengan Pelaporan Progres Persen Real-Time
+suspend fun renderUltraFastOpenGLMediaCodec(
     slides: List<File>,
     wavAudioFile: File,
     totalDurationMs: Long,
-    outputFile: File
+    width: Int,
+    height: Int,
+    outputFile: File,
+    onProgress: suspend (Float) -> Unit
 ) = withContext(Dispatchers.Default) {
-    val width = 1080
-    val height = 1920
-    val fps = 24
-    val totalFrames = ((totalDurationMs.coerceAtLeast(2000L) / 1000.0) * fps).toInt().coerceAtLeast(fps * 2)
+    val safeDurationMs = totalDurationMs.coerceAtLeast(2000L)
+    val bitrate = if (width >= 2160) 14_000_000 else 5_000_000
 
     val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
         setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-        setInteger(MediaFormat.KEY_BIT_RATE, 4_500_000)
-        setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+        setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+        setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
     }
 
     val videoEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
@@ -728,7 +756,6 @@ suspend fun renderWithDirectHardwareMediaCodec(
     val inputSurface = videoEncoder.createInputSurface()
     videoEncoder.start()
 
-    // Baca info PCM dari file WAV
     val wavBytes = wavAudioFile.readBytes()
     val sampleRate = ByteBuffer.wrap(wavBytes, 24, 4).order(ByteOrder.LITTLE_ENDIAN).int.coerceAtLeast(16000)
     val channels = ByteBuffer.wrap(wavBytes, 22, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt().coerceIn(1, 2)
@@ -747,7 +774,6 @@ suspend fun renderWithDirectHardwareMediaCodec(
     var videoTrackIndex = -1
     var audioTrackIndex = -1
     var muxerStarted = false
-
     val bufferInfo = MediaCodec.BufferInfo()
 
     fun drainEncoder(encoder: MediaCodec, isVideo: Boolean, endOfStream: Boolean) {
@@ -782,31 +808,32 @@ suspend fun renderWithDirectHardwareMediaCodec(
         }
     }
 
-    // 1. Encode Video Frames ke Surface
-    var currentSlideIdx = -1
-    var currentBitmap: Bitmap? = null
-    for (frameIdx in 0 until totalFrames) {
-        val slideIdx = ((frameIdx.toLong() * slides.size) / totalFrames).toInt().coerceIn(0, slides.lastIndex)
-        if (slideIdx != currentSlideIdx) {
-            currentBitmap?.recycle()
-            currentBitmap = BitmapFactory.decodeFile(slides[slideIdx].absolutePath)
-            currentSlideIdx = slideIdx
-        }
-        val canvas = inputSurface.lockCanvas(null)
-        try {
-            currentBitmap?.let { canvas.drawBitmap(it, 0f, 0f, null) }
-        } finally {
-            inputSurface.unlockCanvasAndPost(canvas)
-        }
-        drainEncoder(videoEncoder, isVideo = true, endOfStream = false)
-    }
-    currentBitmap?.recycle()
-    drainEncoder(videoEncoder, isVideo = true, endOfStream = true)
+    val eglHelper = EglSurfaceRenderer(inputSurface, width, height)
+    eglHelper.makeCurrent()
 
-    // 2. Encode Audio PCM ke AAC
+    val slideDurationNs = (safeDurationMs * 1_000_000L) / slides.size
+    slides.forEachIndexed { idx, file ->
+        val bmp = BitmapFactory.decodeFile(file.absolutePath)
+        val ptsNs = idx * slideDurationNs
+        eglHelper.drawBitmapWithPts(bmp, ptsNs)
+        bmp.recycle()
+        drainEncoder(videoEncoder, isVideo = true, endOfStream = false)
+
+        withContext(Dispatchers.Main) {
+            onProgress(((idx + 1).toFloat() / slides.size) * 0.65f)
+        }
+    }
+
+    val lastBmp = BitmapFactory.decodeFile(slides.last().absolutePath)
+    eglHelper.drawBitmapWithPts(lastBmp, safeDurationMs * 1_000_000L)
+    lastBmp.recycle()
+    drainEncoder(videoEncoder, isVideo = true, endOfStream = true)
+    eglHelper.release()
+
     var pcmOffset = 0
     val bytesPerSample = 2 * channels
     var audioEosSent = false
+    var chunkCounter = 0
     while (!audioEosSent) {
         val inIdx = audioEncoder.dequeueInputBuffer(5000L)
         if (inIdx >= 0) {
@@ -822,10 +849,18 @@ suspend fun renderWithDirectHardwareMediaCodec(
                 audioEncoder.queueInputBuffer(inIdx, 0, chunkSize, ptsUs, 0)
                 pcmOffset += chunkSize
             }
+            chunkCounter++
+            if (chunkCounter % 15 == 0) {
+                val audioRatio = (pcmOffset.toFloat() / pcmData.size.coerceAtLeast(1)).coerceIn(0f, 1f)
+                withContext(Dispatchers.Main) {
+                    onProgress(0.65f + (audioRatio * 0.35f))
+                }
+            }
         }
         drainEncoder(audioEncoder, isVideo = false, endOfStream = false)
     }
     drainEncoder(audioEncoder, isVideo = false, endOfStream = true)
+    withContext(Dispatchers.Main) { onProgress(1.0f) }
 
     videoEncoder.stop()
     videoEncoder.release()
@@ -838,9 +873,125 @@ suspend fun renderWithDirectHardwareMediaCodec(
     muxer.release()
 }
 
-fun saveVideoToGallery(context: Context, videoFile: File) {
+private class EglSurfaceRenderer(surface: Surface, private val width: Int, private val height: Int) {
+    private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+    private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
+    private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var program = 0
+    private var textureId = 0
+
+    private val vertexBuffer: FloatBuffer = ByteBuffer.allocateDirect(16 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+        put(floatArrayOf(
+            -1f, -1f, 0f, 1f,
+             1f, -1f, 1f, 1f,
+            -1f,  1f, 0f, 0f,
+             1f,  1f, 1f, 0f
+        ))
+        position(0)
+    }
+
+    init {
+        eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        val version = IntArray(2)
+        EGL14.eglInitialize(eglDisplay, version, 0, version, 1)
+
+        val attribList = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            0x3142, 1,
+            EGL14.EGL_NONE
+        )
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val numConfigs = IntArray(1)
+        EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfigs, 0)
+
+        val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+        eglContext = EGL14.eglCreateContext(eglDisplay, configs[0], EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
+
+        val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
+        eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, configs[0], surface, surfaceAttribs, 0)
+    }
+
+    fun makeCurrent() {
+        EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+        GLES20.glViewport(0, 0, width, height)
+
+        val vs = compileShader(GLES20.GL_VERTEX_SHADER, """
+            attribute vec2 aPos;
+            attribute vec2 aTex;
+            varying vec2 vTex;
+            void main() {
+                gl_Position = vec4(aPos, 0.0, 1.0);
+                vTex = aTex;
+            }
+        """.trimIndent())
+
+        val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, """
+            precision mediump float;
+            varying vec2 vTex;
+            uniform sampler2D uTex;
+            void main() {
+                gl_FragColor = texture2D(uTex, vTex);
+            }
+        """.trimIndent())
+
+        program = GLES20.glCreateProgram()
+        GLES20.glAttachShader(program, vs)
+        GLES20.glAttachShader(program, fs)
+        GLES20.glLinkProgram(program)
+
+        val textures = IntArray(1)
+        GLES20.glGenTextures(1, textures, 0)
+        textureId = textures[0]
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+    }
+
+    fun drawBitmapWithPts(bitmap: Bitmap, ptsNanoseconds: Long) {
+        GLES20.glUseProgram(program)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
+        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+
+        val posLoc = GLES20.glGetAttribLocation(program, "aPos")
+        val texLoc = GLES20.glGetAttribLocation(program, "aTex")
+
+        vertexBuffer.position(0)
+        GLES20.glEnableVertexAttribArray(posLoc)
+        GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 16, vertexBuffer)
+
+        vertexBuffer.position(2)
+        GLES20.glEnableVertexAttribArray(texLoc)
+        GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 16, vertexBuffer)
+
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, ptsNanoseconds)
+        EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+    }
+
+    private fun compileShader(type: Int, src: String): Int {
+        val shader = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(shader, src)
+        GLES20.glCompileShader(shader)
+        return shader
+    }
+
+    fun release() {
+        EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+        EGL14.eglDestroySurface(eglDisplay, eglSurface)
+        EGL14.eglDestroyContext(eglDisplay, eglContext)
+        EGL14.eglTerminate(eglDisplay)
+    }
+}
+
+fun saveVideoToGallery(context: Context, videoFile: File, resLabel: String) {
     val values = ContentValues().apply {
-        put(MediaStore.Video.Media.DISPLAY_NAME, "NewsCast_1080p_${System.currentTimeMillis()}.mp4")
+        put(MediaStore.Video.Media.DISPLAY_NAME, "NewsCast_${resLabel}_${System.currentTimeMillis()}.mp4")
         put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/NewsCastAI")
