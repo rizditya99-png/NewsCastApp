@@ -10,6 +10,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.text.Html
 import android.util.Base64
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -78,7 +79,6 @@ fun NewsCastScreen() {
     var newsUrl by remember { mutableStateOf("") }
     var headline by remember { mutableStateOf("") }
     var scriptText by remember { mutableStateOf("") }
-    // Default ke suara penyiar berita pria (karakter bariton seperti sampel referensi)
     var selectedVoice by remember {
         mutableStateOf(prefs.getString("selected_voice", "BeritaPria") ?: "BeritaPria")
     }
@@ -113,7 +113,7 @@ fun NewsCastScreen() {
                 apiKey = it
                 prefs.edit().putString("gemini_api_key", it.trim()).apply()
             },
-            label = { Text("Gemini API Key") },
+            label = { Text("Gemini API Key (Opsional - Bisa Kosong)") },
             visualTransformation = PasswordVisualTransformation(),
             modifier = Modifier.fillMaxWidth(),
             singleLine = true
@@ -129,15 +129,15 @@ fun NewsCastScreen() {
 
         Button(
             onClick = {
-                if (apiKey.isBlank() || newsUrl.isBlank()) {
-                    Toast.makeText(context, "Isi API Key dan Link Berita dulu!", Toast.LENGTH_SHORT).show()
+                if (newsUrl.isBlank()) {
+                    Toast.makeText(context, "Masukkan Link Berita terlebih dahulu!", Toast.LENGTH_SHORT).show()
                     return@Button
                 }
                 scope.launch {
                     isProcessing = true
-                    statusMessage = "AI sedang merangkum berita untuk 15 detik..."
+                    statusMessage = "Mengambil inti berita dari web..."
                     try {
-                        val (title, script) = fetchNewsScriptFromGemini(apiKey.trim(), newsUrl.trim())
+                        val (title, script) = fetchNewsSmart(apiKey.trim(), newsUrl.trim())
                         headline = title
                         scriptText = script
                         statusMessage = "Naskah 15 detik siap! Pilih gambar lalu render."
@@ -176,7 +176,6 @@ fun NewsCastScreen() {
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
-        // Baris 1: Suara Pembaca Berita Tetap (Konsisten & Tanpa Batas Kuota)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf(
                 "BeritaPria" to "Penyiar Pria (Bariton)",
@@ -193,7 +192,6 @@ fun NewsCastScreen() {
             }
         }
 
-        // Baris 2: Opsi Suara AI Cloud (Jika kuota API tersedia)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("Charon", "Kore", "Puck").forEach { voice ->
                 FilterChip(
@@ -282,60 +280,113 @@ fun NewsCastScreen() {
 }
 
 private val httpClient = OkHttpClient.Builder()
-    .connectTimeout(30, TimeUnit.SECONDS)
-    .readTimeout(60, TimeUnit.SECONDS)
+    .connectTimeout(25, TimeUnit.SECONDS)
+    .readTimeout(45, TimeUnit.SECONDS)
     .build()
 
-// 1. Panggil Gemini 3.5 Flash Lite untuk merangkum link berita menjadi naskah 15 detik
-suspend fun fetchNewsScriptFromGemini(apiKey: String, url: String): Pair<String, String> = withContext(Dispatchers.IO) {
-    val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=$apiKey"
-    val prompt = """
-        Baca berita dari tautan ini: $url
-        Buat ringkasan narasi berita Bahasa Indonesia untuk durasi TEPAT 15 DETIK (28 sampai 34 kata saja).
-        Gaya penyiar berita olahraga/terkini: padat, lugas, dan akhiri dengan satu kalimat tanya retoris yang menarik.
-        Format wajib:
-        JUDUL: [Maksimal 4 kata]
-        NASKAH: [28-34 kata tanpa tanda bintang atau kurung]
-    """.trimIndent()
+// 1. Ambil artikel web langsung (100% gratis & tanpa batas kuota HTTP 429!)
+suspend fun fetchNewsSmart(apiKey: String, url: String): Pair<String, String> = withContext(Dispatchers.IO) {
+    val cleanUrl = if (url.startsWith("http://") || url.startsWith("https://")) url else "https://$url"
 
-    val bodyJson = JSONObject().apply {
-        put("contents", JSONArray().put(JSONObject().apply {
-            put("parts", JSONArray().put(JSONObject().put("text", prompt)))
-        }))
-        put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
-    }
-
-    val request = Request.Builder()
-        .url(endpoint)
-        .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
+    val webReq = Request.Builder()
+        .url(cleanUrl)
+        .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
         .build()
 
-    httpClient.newCall(request).execute().use { resp ->
-        val raw = resp.body?.string() ?: throw Exception("Respon kosong")
-        if (!resp.isSuccessful) throw Exception("HTTP ${resp.code}: $raw")
-
-        val text = JSONObject(raw)
-            .getJSONArray("candidates").getJSONObject(0)
-            .getJSONObject("content").getJSONArray("parts")
-            .getJSONObject(0).getString("text")
-
-        var title = "BERITA TERKINI"
-        var script = text
-        text.lines().forEach { line ->
-            if (line.startsWith("JUDUL:", ignoreCase = true)) {
-                title = line.substringAfter(":").replace("*", "").trim()
-            } else if (line.startsWith("NASKAH:", ignoreCase = true)) {
-                script = line.substringAfter(":").replace("*", "").trim()
-            }
-        }
-        Pair(title, script)
+    val htmlBody = httpClient.newCall(webReq).execute().use { resp ->
+        if (!resp.isSuccessful) throw Exception("Web tidak bisa diakses (HTTP ${resp.code})")
+        resp.body?.string() ?: throw Exception("Halaman web kosong")
     }
+
+    // Ekstrak judul dari tag <title> atau <h1>
+    val rawTitleMatch = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        .find(htmlBody)?.groupValues?.get(1) ?: "BERITA TERKINI"
+    val cleanFullTitle = Html.fromHtml(rawTitleMatch, Html.FROM_HTML_MODE_LEGACY).toString()
+        .substringBefore("|")
+        .substringBefore(" - ")
+        .trim()
+
+    val shortHeadline = cleanFullTitle.split(Regex("\\s+")).take(4).joinToString(" ").ifBlank { "BERITA TERKINI" }
+
+    // Ekstrak paragraf berita dari tag <p>
+    val paragraphs = Regex("<p[^>]*>(.*?)</p>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        .findAll(htmlBody)
+        .map { Html.fromHtml(it.groupValues[1], Html.FROM_HTML_MODE_LEGACY).toString().replace(Regex("\\s+"), " ").trim() }
+        .filter { it.length > 45 && !it.contains("Baca juga", ignoreCase = true) && !it.contains("Copyright", ignoreCase = true) }
+        .take(5)
+        .toList()
+
+    val articleSnippet = if (paragraphs.isNotEmpty()) {
+        paragraphs.joinToString(" ")
+    } else {
+        cleanFullTitle
+    }
+
+    // Jika API Key diisi, coba rapikan dengan Gemini standar (tanpa google_search agar hemat kuota);
+    // jika kuota habis/kosong, langsung susun otomatis di HP secara instan!
+    if (apiKey.isNotBlank()) {
+        try {
+            val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=$apiKey"
+            val prompt = """
+                Rangkum teks berita berikut menjadi narasi pembawa berita Bahasa Indonesia untuk DURASI TEPAT 15 DETIK (28 sampai 34 kata saja).
+                Teks berita:
+                Judul: $cleanFullTitle
+                Isi: ${articleSnippet.take(1500)}
+                
+                Format wajib:
+                JUDUL: [Maksimal 4 kata]
+                NASKAH: [28-34 kata tanpa tanda bintang atau kurung]
+            """.trimIndent()
+
+            val bodyJson = JSONObject().apply {
+                put("contents", JSONArray().put(JSONObject().apply {
+                    put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                }))
+            }
+
+            val req = Request.Builder()
+                .url(endpoint)
+                .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val raw = resp.body?.string() ?: ""
+                    val text = JSONObject(raw)
+                        .getJSONArray("candidates").getJSONObject(0)
+                        .getJSONObject("content").getJSONArray("parts")
+                        .getJSONObject(0).getString("text")
+
+                    var aiTitle = shortHeadline
+                    var aiScript = ""
+                    text.lines().forEach { line ->
+                        if (line.startsWith("JUDUL:", ignoreCase = true)) {
+                            aiTitle = line.substringAfter(":").replace("*", "").trim()
+                        } else if (line.startsWith("NASKAH:", ignoreCase = true)) {
+                            aiScript = line.substringAfter(":").replace("*", "").trim()
+                        }
+                    }
+                    if (aiScript.isNotBlank()) {
+                        return@withContext Pair(aiTitle, aiScript)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Lanjut ke pemrosesan lokal otomatis di bawah
+        }
+    }
+
+    // Pemrosesan Lokal Otomatis (100% Gratis & Tanpa Batas Kuota): ambil 30-34 kata pembuka inti berita
+    val combinedText = "$cleanFullTitle. $articleSnippet"
+    val words = combinedText.split(Regex("\\s+")).filter { it.isNotBlank() }
+    val script32Words = words.take(32).joinToString(" ").trimEnd(',', ';', ':') + "."
+    Pair(shortHeadline, script32Words)
 }
 
-// 2A. Panggil Gemini TTS Cloud dengan instruksi gaya penyiar berita bariton (seperti sampel referensi)
+// 2A. Panggil Gemini TTS Cloud
 suspend fun generateVoiceOverWav(context: Context, apiKey: String, script: String, voiceName: String): File = withContext(Dispatchers.IO) {
     val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=$apiKey"
-    val styleInstruction = "Bacakan dengan suara bariton penyiar berita televisi Indonesia yang berwibawa, artikulasi sangat jernih, tempo stabil 140 kata per menit, dan intonasi tegas yang sedikit naik pada kalimat tanya penutup: $script"
+    val styleInstruction = "Bacakan dengan suara bariton penyiar berita televisi Indonesia yang berwibawa, artikulasi sangat jernih, tempo stabil 140 kata per menit: $script"
     val bodyJson = JSONObject().apply {
         put("contents", JSONArray().put(JSONObject().apply {
             put("parts", JSONArray().put(JSONObject().put("text", styleInstruction)))
@@ -402,12 +453,9 @@ suspend fun generateNewsAnchorTtsWav(context: Context, script: String, isMale: B
                 tts?.voice = chosenVoice
             }
 
-            // Kalibrasi sesuai analisis vokal referensi MP3:
-            // Nada bariton hangat (~115 Hz -> pitch 0.82f) dan tempo berita stabil (~140 WPM -> rate 1.03f)
             tts?.setPitch(if (isMale) 0.82f else 1.02f)
             tts?.setSpeechRate(if (isMale) 1.03f else 1.06f)
 
-            // Format jeda frasa dan singkatan agar dibaca jelas seperti penyiar berita
             val newsFormattedScript = script
                 .replace("MSI", "M S I")
                 .replace(",", ", ")
