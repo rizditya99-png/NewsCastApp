@@ -49,4 +49,7 @@ dependencies {
     implementation("androidx.media3:media3-common:$media3Version")
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // Mesin AI Neural TTS 100% Offline (Sherpa-ONNX)
+    implementation("com.k2fsa.sherpa.onnx:sherpa-onnx-android:1.10.30")
 }
