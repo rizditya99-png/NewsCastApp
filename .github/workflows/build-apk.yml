@@ -23,6 +23,11 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      - name: Download Sherpa-ONNX AAR
+        run: |
+          mkdir -p app/libs
+          curl -L -o app/libs/sherpa-onnx.aar https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.23/sherpa-onnx-1.12.23.aar
+
       - name: Build Debug APK
         run: gradle assembleDebug --no-daemon
 
