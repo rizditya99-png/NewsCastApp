@@ -7,18 +7,6 @@ android {
     namespace = "com.newscast.ai"
     compileSdk = 34
 
-    signingConfigs {
-        create("persistentKey") {
-            val ksFile = file("newscast_release.jks")
-            if (ksFile.exists()) {
-                storeFile = ksFile
-                storePassword = "newscast123"
-                keyAlias = "newscast"
-                keyPassword = "newscast123"
-            }
-        }
-    }
-
     defaultConfig {
         applicationId = "com.newscast.ai"
         minSdk = 26
@@ -27,16 +15,25 @@ android {
         versionName = "1.0"
     }
 
-    buildTypes {
-        getByName("debug") {
-            if (file("newscast_release.jks").exists()) {
-                signingConfig = signingConfigs.getByName("persistentKey")
-            }
-        }
-        release {
-            isMinifyEnabled = false
+    signingConfigs {
+        create("persistentKey") {
+            storeFile = file("newscast_release.jks")
+            storePassword = "newscast123"
+            keyAlias = "newscast"
+            keyPassword = "newscast123"
         }
     }
+
+    buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("persistentKey")
+        }
+        getByName("release") {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("persistentKey")
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
